@@ -1586,6 +1586,21 @@ def _text(body, field, *, required=True, default=None):
     return str(value).strip()
 
 
+def _decorate(row: dict, today: str) -> dict:
+    """Add the two things a reader needs and cannot compute: the lot key and the days left."""
+    out = dict(row)
+    out["identity_key"] = f"{row.get('barcode')}|{row.get('production_date')}|{row.get('expiry_date')}"
+    for field, label in (("return_due_date", "days_to_return"),
+                         ("expiry_date", "days_to_expiry")):
+        value = row.get(field)
+        if value:
+            try:
+                out[label] = (parse_date(value) - parse_date(today)).days
+            except ValueError:
+                out[label] = None
+    return out
+
+
 def _item_code(conn, value: str) -> str:
     """Accept either the item code or one of its barcodes."""
     value = (value or "").strip()
@@ -1698,7 +1713,11 @@ class Api:
             raise ApiError(400, "missing_field", "barcode is required")
         conn = connect(self.db_path)
         try:
-            return Queries(conn).scan(barcode, as_of=self.today())
+            today = self.today()
+            out = Queries(conn).scan(barcode, as_of=today)
+            out["lots"] = [_decorate(r, today) for r in out.get("lots", [])]
+            out["lot_count"] = len(out["lots"])
+            return out
         finally:
             conn.close()
 
@@ -1713,6 +1732,8 @@ class Api:
                 if not view.get("found"):
                     raise ApiError(404, "no_item", f"nothing for barcode {barcode}")
                 view["as_of"] = self.today()
+                view["lots"] = [_decorate(r, view["as_of"]) for r in view.get("lots", [])]
+                view["lot_count"] = len(view["lots"])
                 return view
             if not text:
                 raise ApiError(400, "missing_field", "pass barcode or q")
@@ -1726,39 +1747,53 @@ class Api:
 
     def _alerts(self, query: dict) -> dict:
         within = int((query.get("within_days") or ["7"])[0])
+        only = (query.get("only") or [""])[0].strip()
+        limit = query.get("limit")
+        limit = min(int(limit[0]), 500) if limit else None
         conn = connect(self.db_path)
         try:
             q = Queries(conn)
             today = self.today()
-            expired = q.expiring(today, within_days=0)
-            expiring = q.expiring(today, within_days=within)
+            expired = [_decorate(r, today) for r in q.expiring(today, within_days=0)]
+            expiring = [_decorate(r, today) for r in q.expiring(today, within_days=within)]
             returns = q.must_return_this_week(today)
-            return {
+            due = [_decorate(r, today) for r in returns["due_this_week"]]
+            overdue = [_decorate(r, today) for r in returns["overdue"]]
+            payload = {
                 "as_of": today,
                 "within_days": within,
                 "counts": {
                     "expired": len(expired),
                     "expiring": len(expiring),
-                    "returns_due": len(returns["due_this_week"]),
-                    "returns_overdue": len(returns["overdue"]),
+                    "returns_due": len(due),
+                    "returns_overdue": len(overdue),
                     "posted_with_alert": q.alert_counts(),
                 },
-                "expired": expired,
-                "expiring": expiring,
-                "returns_due": returns["due_this_week"],
-                "returns_overdue": returns["overdue"],
                 "note": "quantities are null until a lot is counted; dates always come "
                         "from the register",
             }
+            lists = {"expired": expired, "expiring": expiring,
+                     "returns_due": due, "returns_overdue": overdue}
+            if only == "counts":
+                return payload
+            wanted = [only] if only in lists else list(lists)
+            for name in wanted:
+                rows = lists[name]
+                payload[name] = rows[:limit] if limit else rows
+                payload[name + "_count"] = len(rows)
+            return payload
         finally:
             conn.close()
 
     def _documents(self, query: dict) -> dict:
         limit = min(int((query.get("limit") or ["20"])[0]), 200)
         doc_type = (query.get("type") or [None])[0]
+        since = (query.get("since") or [None])[0]
         conn = connect(self.db_path)
         try:
             docs = Queries(conn).documents(doc_type=doc_type, limit=limit)
+            if since:
+                docs = [d for d in docs if (d.get("posted_at") or "") >= since]
             for d in docs:
                 d.pop("id", None)
             return {"count": len(docs), "documents": docs}
@@ -2529,11 +2564,16 @@ def main(argv):
         DB_PATH = argv[1]
     port = int(os.environ.get("PORT") or (argv[2] if len(argv) > 2 else 8000))
     if not os.path.exists(DB_PATH):
-        prebuilt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed.db")
-        if os.path.exists(prebuilt):
-            shutil.copyfile(prebuilt, DB_PATH)
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("seed-v2.json.gz", "seed.json.gz"):
+            candidate = os.path.join(here, name)
+            if os.path.exists(candidate):
+                bootstrap(DB_PATH, candidate)
+                break
         else:
-            bootstrap(DB_PATH, SEED)
+            prebuilt = os.path.join(here, "seed.db")
+            if os.path.exists(prebuilt):
+                shutil.copyfile(prebuilt, DB_PATH)
     conn = connect(DB_PATH)
     ensure_locations(conn)
     conn.close()
