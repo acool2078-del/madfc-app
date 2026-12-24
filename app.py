@@ -1339,10 +1339,12 @@ class Queries:
         """Lots whose supplier return window closes between start and end."""
         rows = self.conn.execute(
             "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
-            "l.production_date, l.expiry_date, l.return_due_date, t.qty "
+            "l.production_date, l.expiry_date, l.return_due_date, t.qty, "
+            "(SELECT COUNT(*) FROM stock_move m WHERE m.lot_id = l.id) AS move_count "
             "FROM lot l JOIN item i ON i.id = l.item_id "
-            "JOIN v_lot_total t ON t.lot_id = l.id "
-            "WHERE l.return_due_date BETWEEN ? AND ? AND t.qty > ? "
+            "LEFT JOIN v_lot_total t ON t.lot_id = l.id "
+            "WHERE l.return_due_date BETWEEN ? AND ? "
+            "AND (t.qty > ? OR (t.qty IS NULL AND move_count = 0)) "
             "ORDER BY l.return_due_date, i.code",
             (start, end, min_qty),
         ).fetchall()
@@ -1353,17 +1355,22 @@ class Queries:
         week_end = (day + timedelta(days=days)).isoformat()
         overdue = self.conn.execute(
             "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
-            "l.return_due_date, t.qty FROM lot l JOIN item i ON i.id = l.item_id "
-            "JOIN v_lot_total t ON t.lot_id = l.id "
-            "WHERE l.return_due_date < ? AND t.qty > 0 ORDER BY l.return_due_date",
+            "l.return_due_date, t.qty, "
+            "(SELECT COUNT(*) FROM stock_move m WHERE m.lot_id = l.id) AS move_count "
+            "FROM lot l JOIN item i ON i.id = l.item_id "
+            "LEFT JOIN v_lot_total t ON t.lot_id = l.id "
+            "WHERE l.return_due_date < ? AND (t.qty > 0 OR (t.qty IS NULL AND move_count = 0)) "
+            "ORDER BY l.return_due_date",
             (as_of,),
         ).fetchall()
         due = self.returns_due(as_of, week_end)
         return {"as_of": as_of, "through": week_end,
                 "due_this_week": [dict(r) for r in due],
                 "overdue": [dict(r) for r in overdue],
-                "units_due": sum(r["qty"] for r in due),
-                "units_overdue": sum(r["qty"] for r in overdue)}
+                "units_due": sum(r["qty"] or 0 for r in due),
+                "units_overdue": sum(r["qty"] or 0 for r in overdue),
+                "counted_due": sum(1 for r in due if r["qty"] is not None),
+                "counted_overdue": sum(1 for r in overdue if r["qty"] is not None)}
 
     def expiring(self, as_of: str, within_days: int = 30) -> list[dict]:
         day = parse_date(as_of)
@@ -1371,10 +1378,12 @@ class Queries:
         rows = self.conn.execute(
             "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
             "l.expiry_date, l.return_due_date, t.qty, "
-            "(julianday(l.expiry_date) - julianday(?)) AS days_left "
+            "(julianday(l.expiry_date) - julianday(?)) AS days_left, "
+            "(SELECT COUNT(*) FROM stock_move m WHERE m.lot_id = l.id) AS move_count "
             "FROM lot l JOIN item i ON i.id = l.item_id "
-            "JOIN v_lot_total t ON t.lot_id = l.id "
-            "WHERE l.expiry_date <= ? AND t.qty > 0 ORDER BY l.expiry_date",
+            "LEFT JOIN v_lot_total t ON t.lot_id = l.id "
+            "WHERE l.expiry_date <= ? AND (t.qty > 0 OR (t.qty IS NULL AND move_count = 0)) "
+            "ORDER BY l.expiry_date",
             (as_of, end),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -1543,6 +1552,11 @@ nav a{flex:1;text-align:center;padding:12px 4px;font-size:12px;color:#9fb3d6}
 nav a b{display:block;font-size:19px;font-weight:400}
 h1{font-size:20px;margin:16px 0 4px}
 """
+
+
+def qty_txt(value) -> str:
+    """A quantity that may not exist yet: lots are counted before they have one."""
+    return "unallocated" if value is None else f"{value:g}"
 
 
 def esc(value) -> str:
@@ -1724,6 +1738,7 @@ class Handler(BaseHTTPRequestHandler):
 <div class="card"><h2>Alerts</h2>
 <div class="muted">Issued after expiry: {counts['expired']} · Below minimum shelf life: {counts['short_life']}</div>
 <div class="muted">Expiring within 7 days: {len(expiring)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div>
+<div class="muted">Quantities appear after the first count on a lot; until then a lot is listed by its register dates.</div>
 </div>
 <div class="card"><h2>Recent documents</h2><table>
 <tr><th>Number</th><th>Type</th><th>Author</th><th>Status</th></tr>{rows}</table></div>
@@ -1956,20 +1971,21 @@ and the old lot stays in the record at zero.</div>
         returns = q.must_return_this_week(today)
         exp_rows = "".join(
             f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['barcode'])}</td>"
-            f"<td>{esc(r['expiry_date'])}</td><td>{r['qty']:g}</td></tr>"
+            f"<td>{esc(r['expiry_date'])}</td><td>{qty_txt(r['qty'])}</td></tr>"
             for r in expired[:15])
         due_rows = "".join(
             f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['return_due_date'])}</td>"
-            f"<td>{r['qty']:g}</td></tr>" for r in returns["due_this_week"][:15])
+            f"<td>{qty_txt(r['qty'])}</td></tr>" for r in returns["due_this_week"][:15])
         over_rows = "".join(
             f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['return_due_date'])}</td>"
-            f"<td>{r['qty']:g}</td></tr>" for r in returns["overdue"][:15])
+            f"<td>{qty_txt(r['qty'])}</td></tr>" for r in returns["overdue"][:15])
         return f"""<div class="card"><h2>Summary</h2>
 <div class="muted">Issued after expiry: {counts['expired']} · Below minimum shelf life: {counts['short_life']}</div>
-<div class="muted">Expired with stock: {len(expired)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div></div>
+<div class="muted">Expired: {len(expired)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div>
+<div class="muted">Lots with a counted quantity: {sum(1 for r in expired if r['qty'] is not None)} expired · {returns['counted_due']} due this week · {returns['counted_overdue']} overdue. The rest are listed by their register dates and are unallocated.</div></div>
 <div class="card"><h2>Documents posted with an alert</h2><table>
 <tr><th>Document</th><th>Item</th><th>Alert</th></tr>{rows or '<tr><td colspan=3>None</td></tr>'}</table></div>
-<div class="card"><h2>Expired with stock</h2><table>
+<div class="card"><h2>Expired lots</h2><table>
 <tr><th>Item</th><th>Barcode</th><th>Exp.</th><th>Qty</th></tr>{exp_rows or '<tr><td colspan=4>None</td></tr>'}</table></div>
 <div class="card"><h2>Returns due this week</h2><table>
 <tr><th>Item</th><th>Return due</th><th>Qty</th></tr>{due_rows or '<tr><td colspan=3>None</td></tr>'}</table></div>
