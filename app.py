@@ -1,0 +1,2048 @@
+"""MADFC inventory demo, single file, standard library only."""
+import gzip
+import json
+import os
+import shutil
+import sys
+import urllib.parse
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+"""Engine plumbing: connection, ids, time, document numbering."""
+
+import json
+import os
+import sqlite3
+import uuid
+from datetime import date, datetime, timezone
+
+SCHEMA_SQL = r"""-- MADFC inventory engine - schema v1
+-- Every balance is derived from stock_move rows. Every stock_move row is
+-- produced by posting a document. Nothing else may touch a balance.
+PRAGMA foreign_keys = ON;
+
+-- ---------------------------------------------------------------- master data
+
+CREATE TABLE IF NOT EXISTS policy (
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  shelf_life_days     INTEGER,            -- production -> expiry default
+  return_window_days  INTEGER NOT NULL DEFAULT 0,
+  return_basis        TEXT NOT NULL DEFAULT 'expiry'
+                      CHECK (return_basis IN ('received','production','expiry')),
+  min_remaining_days  INTEGER NOT NULL DEFAULT 0,
+  note                TEXT,
+  created_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS item (
+  id               TEXT PRIMARY KEY,
+  code             TEXT NOT NULL UNIQUE,   -- internal SKU
+  name             TEXT NOT NULL,
+  name_ar          TEXT,
+  category         TEXT,
+  unit             TEXT NOT NULL DEFAULT 'piece',
+  units_per_carton INTEGER,
+  is_lot_tracked   INTEGER NOT NULL DEFAULT 1,
+  policy_id        TEXT REFERENCES policy(id),
+  active           INTEGER NOT NULL DEFAULT 1,
+  created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS item_barcode (
+  barcode TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES item(id),
+  kind    TEXT NOT NULL DEFAULT 'unit' CHECK (kind IN ('unit','inner','case'))
+);
+
+CREATE TABLE IF NOT EXISTS supplier (
+  id         TEXT PRIMARY KEY,
+  code       TEXT UNIQUE,
+  name       TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS location (
+  id          TEXT PRIMARY KEY,
+  code        TEXT NOT NULL UNIQUE,
+  name        TEXT,
+  kind        TEXT NOT NULL CHECK (kind IN
+              ('warehouse','rack','shelf','fridge','freezer','staging',
+               'quarantine','supplier','customer','scrap','adjustment')),
+  parent_id   TEXT REFERENCES location(id),
+  is_internal INTEGER NOT NULL DEFAULT 1,
+  active      INTEGER NOT NULL DEFAULT 1
+);
+
+-- ---------------------------------------------------------------------- lots
+-- A lot's identity is barcode + production date + expiry date. Never a row
+-- number, never a position in a list. Two register rows with the same triple
+-- stay two lot records: the later one carries duplicate_of, and both keep
+-- their own quantity. identity_key is derived, never edited.
+
+CREATE TABLE IF NOT EXISTS lot (
+  id               TEXT PRIMARY KEY,
+  item_id          TEXT NOT NULL REFERENCES item(id),
+  barcode          TEXT NOT NULL,
+  production_date  TEXT NOT NULL,          -- YYYY-MM-DD
+  expiry_date      TEXT NOT NULL,          -- YYYY-MM-DD
+  identity_key     TEXT NOT NULL,
+  return_due_date  TEXT,
+  policy_id        TEXT REFERENCES policy(id),
+  policy_snapshot  TEXT NOT NULL,          -- JSON of the policy values used
+  supplier_id      TEXT REFERENCES supplier(id),
+  duplicate_of     TEXT REFERENCES lot(id),
+  source_ref       TEXT,                   -- register/Odoo reference, informational
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS lot_identity_idx ON lot(identity_key);
+CREATE INDEX IF NOT EXISTS lot_expiry_idx   ON lot(expiry_date);
+CREATE INDEX IF NOT EXISTS lot_return_idx   ON lot(return_due_date);
+
+-- ---------------------------------------------------------------- documents
+-- receipt | transfer | issue | count | reversal
+-- draft -> posted -> reversed (a reversal is its own document)
+
+CREATE TABLE IF NOT EXISTS document (
+  id                    TEXT PRIMARY KEY,
+  doc_type              TEXT NOT NULL CHECK (doc_type IN
+                        ('receipt','transfer','issue','count','reversal')),
+  number                TEXT NOT NULL UNIQUE,
+  business_date         TEXT NOT NULL,     -- YYYY-MM-DD, warehouse local date
+  created_at            TEXT NOT NULL,     -- UTC ISO-8601
+  author                TEXT NOT NULL,
+  reason                TEXT,
+  status                TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft','posted','reversed')),
+  idempotency_key       TEXT UNIQUE,
+  reverses_document_id  TEXT REFERENCES document(id),
+  source_ref            TEXT,
+  posted_at             TEXT
+);
+CREATE INDEX IF NOT EXISTS document_type_idx ON document(doc_type, business_date);
+
+CREATE TABLE IF NOT EXISTS document_line (
+  id                  TEXT PRIMARY KEY,
+  document_id         TEXT NOT NULL REFERENCES document(id),
+  line_no             INTEGER NOT NULL,
+  item_id             TEXT NOT NULL REFERENCES item(id),
+  lot_id              TEXT REFERENCES lot(id),   -- filled at posting when created
+  -- A line can name a lot by its identity instead of its id. A receipt or a
+  -- count then creates the lot while posting, so a lot cannot exist without
+  -- the document that brought it in.
+  lot_barcode         TEXT,
+  lot_production_date TEXT,
+  lot_expiry_date     TEXT,
+  lot_supplier_id     TEXT REFERENCES supplier(id),
+  lot_allow_duplicate INTEGER NOT NULL DEFAULT 0,
+  from_location_id    TEXT REFERENCES location(id),
+  to_location_id      TEXT REFERENCES location(id),
+  qty                 REAL NOT NULL DEFAULT 0,
+  counted_qty         REAL,                   -- count documents only
+  system_qty          REAL,                   -- count documents only, at posting
+  note                TEXT,
+  UNIQUE (document_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS document_line_doc_idx ON document_line(document_id);
+
+-- -------------------------------------------------------------------- ledger
+
+CREATE TABLE IF NOT EXISTS stock_move (
+  id               TEXT PRIMARY KEY,
+  document_id      TEXT NOT NULL REFERENCES document(id),
+  line_id          TEXT REFERENCES document_line(id),
+  item_id          TEXT NOT NULL REFERENCES item(id),
+  lot_id           TEXT NOT NULL REFERENCES lot(id),
+  from_location_id TEXT REFERENCES location(id),
+  to_location_id   TEXT REFERENCES location(id),
+  qty              REAL NOT NULL CHECK (qty > 0),
+  moved_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stock_move_lot_idx ON stock_move(lot_id, from_location_id);
+CREATE INDEX IF NOT EXISTS stock_move_doc_idx ON stock_move(document_id);
+
+-- Posting never refuses a lot for its dates; it records what the operator
+-- should see. Expired or short-life stock posts and appears under the alerts.
+CREATE TABLE IF NOT EXISTS document_alert (
+  id          TEXT PRIMARY KEY,
+  document_id TEXT NOT NULL REFERENCES document(id),
+  line_id     TEXT REFERENCES document_line(id),
+  lot_id      TEXT REFERENCES lot(id),
+  code        TEXT NOT NULL,
+  message     TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS document_alert_doc_idx ON document_alert(document_id);
+
+-- Odoo gives a total per product and no lots; the register gives lots and
+-- dates but no trustworthy quantities. Until a product is counted, its total
+-- sits here, unallocated, and the lots carry dates only. The first count
+-- allocates the total across the lots the register supplies.
+CREATE TABLE IF NOT EXISTS item_stock (
+  item_id   TEXT PRIMARY KEY REFERENCES item(id),
+  qty       REAL NOT NULL,
+  source    TEXT NOT NULL,
+  read_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS allocation (
+  id          TEXT PRIMARY KEY,
+  document_id TEXT NOT NULL REFERENCES document(id),
+  item_id     TEXT NOT NULL REFERENCES item(id),
+  lot_id      TEXT NOT NULL REFERENCES lot(id),
+  qty         REAL NOT NULL CHECK (qty > 0),
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS doc_sequence (
+  doc_type TEXT NOT NULL,
+  year     TEXT NOT NULL,
+  next_no  INTEGER NOT NULL,
+  PRIMARY KEY (doc_type, year)
+);
+
+-- ------------------------------------------------------------------- guards
+
+CREATE TRIGGER IF NOT EXISTS stock_move_no_update
+BEFORE UPDATE ON stock_move
+BEGIN SELECT RAISE(ABORT, 'stock_move is append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS stock_move_no_delete
+BEFORE DELETE ON stock_move
+BEGIN SELECT RAISE(ABORT, 'stock_move is append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS document_line_no_update
+BEFORE UPDATE ON document_line
+WHEN (SELECT status FROM document WHERE id = OLD.document_id) <> 'draft'
+BEGIN SELECT RAISE(ABORT, 'lines of a posted document are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS document_line_no_delete
+BEFORE DELETE ON document_line
+WHEN (SELECT status FROM document WHERE id = OLD.document_id) <> 'draft'
+BEGIN SELECT RAISE(ABORT, 'lines of a posted document are immutable'); END;
+
+-- A posted document may only change from posted to reversed, and only its
+-- status column. Drafts may be edited.
+CREATE TRIGGER IF NOT EXISTS document_update_guard
+BEFORE UPDATE ON document
+WHEN OLD.status = 'posted'
+ AND NOT (NEW.status = 'reversed'
+          AND NEW.id = OLD.id
+          AND NEW.doc_type = OLD.doc_type
+          AND NEW.number = OLD.number
+          AND NEW.business_date = OLD.business_date
+          AND NEW.author = OLD.author
+          AND NEW.reason IS OLD.reason
+          AND NEW.idempotency_key IS OLD.idempotency_key
+          AND NEW.reverses_document_id IS OLD.reverses_document_id
+          AND NEW.source_ref IS OLD.source_ref
+          AND NEW.posted_at IS OLD.posted_at)
+BEGIN SELECT RAISE(ABORT, 'posted documents are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS document_delete_guard
+BEFORE DELETE ON document
+WHEN OLD.status <> 'draft'
+BEGIN SELECT RAISE(ABORT, 'only draft documents can be deleted'); END;
+
+CREATE TRIGGER IF NOT EXISTS lot_identity_guard
+BEFORE UPDATE OF barcode, production_date, expiry_date, identity_key ON lot
+BEGIN SELECT RAISE(ABORT, 'lot identity is immutable'); END;
+
+-- -------------------------------------------------------------- balance views
+-- Balances are computed from the ledger, so no code path can write a balance.
+
+CREATE VIEW IF NOT EXISTS v_lot_location AS
+SELECT lot_id, location_id, SUM(delta) AS qty
+FROM (
+  SELECT lot_id, to_location_id   AS location_id,  qty AS delta FROM stock_move WHERE to_location_id   IS NOT NULL
+  UNION ALL
+  SELECT lot_id, from_location_id AS location_id, -qty AS delta FROM stock_move WHERE from_location_id IS NOT NULL
+)
+GROUP BY lot_id, location_id
+HAVING SUM(delta) <> 0;
+
+-- On-hand is what sits inside the warehouse. External locations (supplier,
+-- customer, scrap) carry the other side of every move, so across all
+-- locations a lot sums to zero.
+CREATE VIEW IF NOT EXISTS v_lot_total AS
+SELECT b.lot_id, SUM(b.qty) AS qty
+FROM v_lot_location b JOIN location l ON l.id = b.location_id
+WHERE l.is_internal = 1
+GROUP BY b.lot_id;
+
+CREATE VIEW IF NOT EXISTS v_lot_all_locations AS
+SELECT lot_id, SUM(qty) AS qty FROM v_lot_location GROUP BY lot_id;
+
+CREATE VIEW IF NOT EXISTS v_item_total AS
+SELECT l.item_id, SUM(b.qty) AS qty
+FROM v_lot_total b JOIN lot l ON l.id = b.lot_id
+GROUP BY l.item_id;
+"""
+
+# The warehouse runs on Cairo time. Zoneinfo is used when the tz database is
+# present; the fixed offset is a fallback so the engine never depends on it.
+try:  # pragma: no cover - environment dependent
+    from zoneinfo import ZoneInfo
+
+    CAIRO = ZoneInfo("Africa/Cairo")
+except Exception:  # pragma: no cover
+    CAIRO = timezone.utc
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def local_today() -> str:
+    return datetime.now(CAIRO).date().isoformat()
+
+
+def new_id(prefix: str = "") -> str:
+    raw = uuid.uuid4().hex[:24]
+    return f"{prefix}{raw}" if prefix else raw
+
+
+def connect(path: str = ":memory:") -> sqlite3.Connection:
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript(SCHEMA_SQL)
+    return conn
+
+
+def dumps(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def loads(value):
+    return json.loads(value)
+
+
+def parse_date(value: str) -> date:
+    return date.fromisoformat(value)
+
+
+def next_document_number(conn: sqlite3.Connection, doc_type: str, business_date: str) -> str:
+    """Sequential per type and year. Allocated at creation, never renumbered."""
+    year = business_date[:4]
+    row = conn.execute(
+        "SELECT next_no FROM doc_sequence WHERE doc_type = ? AND year = ?", (doc_type, year)
+    ).fetchone()
+    if row is None:
+        n = 1
+        conn.execute(
+            "INSERT INTO doc_sequence (doc_type, year, next_no) VALUES (?, ?, ?)",
+            (doc_type, year, n + 1),
+        )
+    else:
+        n = row["next_no"]
+        conn.execute(
+            "UPDATE doc_sequence SET next_no = ? WHERE doc_type = ? AND year = ?",
+            (n + 1, doc_type, year),
+        )
+    prefix = {
+        "receipt": "RCP",
+        "transfer": "TRF",
+        "issue": "ISS",
+        "count": "CNT",
+        "reversal": "REV",
+    }[doc_type]
+    return f"{prefix}-{year}-{n:06d}"
+
+
+"""The MADFC inventory engine.
+
+Rules this module enforces:
+  * A balance changes only through a posted document (receipt, transfer,
+    issue, count, reversal). Balances are views over the move ledger.
+  * A lot is identified by barcode + production date + expiry date.
+  * Expiry and the supplier return window are set from the item's policy when
+    the lot is created and snapshotted onto the lot, so later policy edits do
+    not rewrite history.
+  * Posted documents and moves are immutable; corrections are new documents.
+"""
+
+import hashlib
+import sqlite3
+from contextlib import contextmanager
+from datetime import timedelta
+
+
+INTERNAL_KINDS = {"warehouse", "rack", "shelf", "fridge", "freezer", "staging", "quarantine"}
+OUTBOUND_REASONS = {"sale", "supplier_return", "damage", "expiry", "sample", "other"}
+
+
+class EngineError(Exception):
+    """A rule the operation relies on said no."""
+
+    def __init__(self, code: str, message: str, detail: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail or {}
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"{self.code}: {self.message}"
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    """BEGIN IMMEDIATE, or join the transaction already open on this connection."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def identity_key(barcode: str, production_date: str, expiry_date: str) -> str:
+    raw = f"{(barcode or '').strip()}|{production_date}|{expiry_date}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+class Engine:
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    # ------------------------------------------------------------ master data
+    def add_policy(self, name, *, shelf_life_days=None, return_window_days=0,
+                   return_basis="expiry", min_remaining_days=0, note=None) -> str:
+        # His register counts the return window back from expiry, so that is
+        # the default here; 'received' and 'production' remain available.
+        if return_basis not in ("received", "production", "expiry"):
+            raise EngineError("bad_policy", "return_basis must be received, production or expiry")
+        pid = new_id("pol_")
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO policy (id,name,shelf_life_days,return_window_days,return_basis,"
+                "min_remaining_days,note,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (pid, name, shelf_life_days, return_window_days, return_basis,
+                 min_remaining_days, note, now_utc()),
+            )
+        return pid
+
+    def add_item(self, code, name, *, name_ar=None, category=None, unit="piece",
+                 units_per_carton=None, policy_id=None, barcodes=()) -> str:
+        iid = new_id("itm_")
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO item (id,code,name,name_ar,category,unit,units_per_carton,"
+                "policy_id,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (iid, code, name, name_ar, category, unit, units_per_carton, policy_id, now_utc()),
+            )
+            for bc in barcodes:
+                self.add_barcode(bc, iid)
+        return iid
+
+    def add_barcode(self, barcode, item_id, kind="unit") -> None:
+        barcode = (barcode or "").strip()
+        if not barcode:
+            raise EngineError("bad_barcode", "empty barcode")
+        self.conn.execute(
+            "INSERT INTO item_barcode (barcode,item_id,kind) VALUES (?,?,?)",
+            (barcode, item_id, kind),
+        )
+
+    def item_for_barcode(self, barcode) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT i.*, b.kind AS barcode_kind FROM item_barcode b "
+            "JOIN item i ON i.id = b.item_id WHERE b.barcode = ?",
+            ((barcode or "").strip(),),
+        ).fetchone()
+
+    def add_supplier(self, name, *, code=None) -> str:
+        sid = new_id("sup_")
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO supplier (id,code,name,created_at) VALUES (?,?,?,?)",
+                (sid, code, name, now_utc()),
+            )
+        return sid
+
+    def add_location(self, code, kind, *, name=None, parent_id=None) -> str:
+        if kind not in INTERNAL_KINDS | {"supplier", "customer", "scrap", "adjustment"}:
+            raise EngineError("bad_location_kind", f"unknown location kind {kind}")
+        lid = new_id("loc_")
+        is_internal = 1 if kind in INTERNAL_KINDS else 0
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO location (id,code,name,kind,parent_id,is_internal) VALUES (?,?,?,?,?,?)",
+                (lid, code, name, kind, parent_id, is_internal),
+            )
+        return lid
+
+    def location(self, code_or_id) -> sqlite3.Row:
+        row = self.conn.execute(
+            "SELECT * FROM location WHERE code = ? OR id = ?", (code_or_id, code_or_id)
+        ).fetchone()
+        if row is None:
+            raise EngineError("no_location", f"unknown location {code_or_id}")
+        return row
+
+    def item(self, code_or_id) -> sqlite3.Row:
+        row = self.conn.execute(
+            "SELECT * FROM item WHERE code = ? OR id = ?", (code_or_id, code_or_id)
+        ).fetchone()
+        if row is None:
+            raise EngineError("no_item", f"unknown item {code_or_id}")
+        return row
+
+    # ------------------------------------------------------------------- lots
+    def derive_expiry(self, item, production_date, expiry_date=None, policy_id=None):
+        """Expiry for a lot: given, or production + the item's shelf life."""
+        prod = parse_date(production_date)
+        if expiry_date:
+            exp = parse_date(expiry_date)
+        else:
+            pol_id = policy_id or item["policy_id"]
+            policy = (self.conn.execute("SELECT * FROM policy WHERE id = ?", (pol_id,)).fetchone()
+                      if pol_id else None)
+            if not policy or policy["shelf_life_days"] is None:
+                raise EngineError(
+                    "expiry_unknown",
+                    "no expiry date and the item's policy has no shelf life to derive one",
+                    {"item": item["code"]},
+                )
+            exp = prod + timedelta(days=policy["shelf_life_days"])
+        if exp <= prod:
+            raise EngineError("bad_dates", "expiry must be after production",
+                              {"production": production_date, "expiry": exp.isoformat()})
+        return exp
+
+    def create_lot(self, item_id, barcode, production_date, expiry_date=None, *,
+                   policy_id=None, supplier_id=None, received_on=None,
+                   allow_duplicate=False, source_ref=None) -> str:
+        """Create a lot record. Identity is barcode+production+expiry.
+
+        allow_duplicate keeps a duplicate register row visible as its own lot
+        instead of merging it: the new row carries duplicate_of.
+        """
+        item = self.item(item_id)
+        barcode = (barcode or "").strip()
+        if not barcode:
+            raise EngineError("bad_barcode", "a lot needs a barcode")
+        prod = parse_date(production_date)
+        exp = self.derive_expiry(item, production_date, expiry_date, policy_id)
+        pol_id = policy_id or item["policy_id"]
+        policy = None
+        if pol_id:
+            policy = self.conn.execute("SELECT * FROM policy WHERE id = ?", (pol_id,)).fetchone()
+
+        snapshot = {"policy_id": None}
+        return_due = None
+        if policy:
+            snapshot = {
+                "policy_id": policy["id"],
+                "name": policy["name"],
+                "shelf_life_days": policy["shelf_life_days"],
+                "return_window_days": policy["return_window_days"],
+                "return_basis": policy["return_basis"],
+                "min_remaining_days": policy["min_remaining_days"],
+            }
+            window = int(policy["return_window_days"] or 0)
+            if policy["return_basis"] == "received":
+                anchor = parse_date(received_on) if received_on else parse_date(local_today())
+                return_due = (anchor + timedelta(days=window)).isoformat()
+            elif policy["return_basis"] == "production":
+                return_due = (prod + timedelta(days=window)).isoformat()
+            else:  # 'expiry': return N days before the lot expires
+                return_due = (exp - timedelta(days=window)).isoformat()
+
+        key = identity_key(barcode, prod.isoformat(), exp.isoformat())
+        existing = self.conn.execute(
+            "SELECT * FROM lot WHERE identity_key = ? ORDER BY created_at", (key,)
+        ).fetchall()
+        duplicate_of = None
+        if existing:
+            if not allow_duplicate:
+                raise EngineError(
+                    "duplicate_lot",
+                    "a lot with this barcode, production and expiry already exists",
+                    {"identity_key": key, "lots": [r["id"] for r in existing]},
+                )
+            duplicate_of = existing[0]["id"]
+
+        lot_id = new_id("lot_")
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO lot (id,item_id,barcode,production_date,expiry_date,identity_key,"
+                "return_due_date,policy_id,policy_snapshot,supplier_id,duplicate_of,source_ref,"
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (lot_id, item["id"], barcode, prod.isoformat(), exp.isoformat(), key,
+                 return_due, snapshot["policy_id"], dumps(snapshot), supplier_id,
+                 duplicate_of, source_ref, now_utc()),
+            )
+        return lot_id
+
+    def lots_by_identity(self, barcode, production_date, expiry_date) -> list[sqlite3.Row]:
+        key = identity_key(barcode, production_date, expiry_date)
+        return self.conn.execute(
+            "SELECT * FROM lot WHERE identity_key = ? ORDER BY created_at", (key,)
+        ).fetchall()
+
+    def resolve_lot(self, item_id, barcode, production_date, expiry_date) -> str:
+        lots = self.lots_by_identity(barcode, production_date, expiry_date)
+        if not lots:
+            raise EngineError("no_lot", "no lot with this identity",
+                              {"barcode": barcode, "production": production_date,
+                               "expiry": expiry_date})
+        if len(lots) > 1:
+            raise EngineError(
+                "lot_ambiguous",
+                "more than one lot carries this identity; choose one explicitly",
+                {"lots": [r["id"] for r in lots]},
+            )
+        return lots[0]["id"]
+
+    def duplicates(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT identity_key, COUNT(*) n, GROUP_CONCAT(id) ids FROM lot "
+            "GROUP BY identity_key HAVING COUNT(*) > 1 ORDER BY n DESC"
+        ).fetchall()
+        return [{"identity_key": r["identity_key"], "count": r["n"],
+                 "lot_ids": r["ids"].split(",")} for r in rows]
+
+    # -------------------------------------------------------------- documents
+    def _document_row(self, document_id) -> sqlite3.Row:
+        row = self.conn.execute("SELECT * FROM document WHERE id = ?", (document_id,)).fetchone()
+        if row is None:
+            raise EngineError("no_document", f"unknown document {document_id}")
+        return row
+
+    def create_document(self, doc_type, author, business_date, lines, *, reason=None,
+                        idempotency_key=None, source_ref=None,
+                        reverses_document_id=None) -> str:
+        if doc_type not in ("receipt", "transfer", "issue", "count", "reversal"):
+            raise EngineError("bad_doc_type", f"unknown document type {doc_type}")
+        if not author:
+            raise EngineError("no_author", "every document needs an author")
+        if not business_date:
+            raise EngineError("no_date", "every document needs a business date")
+        parse_date(business_date)
+        if idempotency_key:
+            hit = self.conn.execute(
+                "SELECT id, doc_type FROM document WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if hit:
+                if hit["doc_type"] != doc_type:
+                    raise EngineError(
+                        "idempotency_conflict",
+                        "this idempotency key already belongs to a different document type",
+                        {"existing_type": hit["doc_type"], "new_type": doc_type})
+                return hit["id"]
+        if not lines and doc_type not in ("count", "reversal"):
+            raise EngineError("no_lines", "a document needs at least one line")
+
+        doc_id = new_id("doc_")
+        with transaction(self.conn):
+            number = next_document_number(self.conn, doc_type, business_date)
+            self.conn.execute(
+                "INSERT INTO document (id,doc_type,number,business_date,created_at,author,"
+                "reason,status,idempotency_key,reverses_document_id,source_ref) "
+                "VALUES (?,?,?,?,?,?,?, 'draft', ?,?,?)",
+                (doc_id, doc_type, number, business_date, now_utc(), author, reason,
+                 idempotency_key, reverses_document_id, source_ref),
+            )
+            for n, line in enumerate(lines, start=1):
+                norm = self._normalize_line(line)
+                self.conn.execute(
+                    "INSERT INTO document_line (id,document_id,line_no,item_id,lot_id,"
+                    "lot_barcode,lot_production_date,lot_expiry_date,lot_supplier_id,"
+                    "lot_allow_duplicate,from_location_id,to_location_id,qty,counted_qty,note) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (new_id("ln_"), doc_id, n, norm["item_id"], norm["lot_id"],
+                     norm["lot_barcode"], norm["lot_production_date"], norm["lot_expiry_date"],
+                     norm["lot_supplier_id"], norm["lot_allow_duplicate"],
+                     norm["from_location_id"], norm["to_location_id"],
+                     float(norm["qty"] or 0), norm["counted_qty"], norm["note"]),
+                )
+        return doc_id
+
+    def _normalize_line(self, line: dict) -> dict:
+        """Accept friendly keys: item/item_id, location/from/to, lot/lot_id."""
+        item_ref = line.get("item") or line.get("item_id")
+        if not item_ref:
+            raise EngineError("no_item", "line is missing an item")
+        item = self.item(item_ref)
+        lot_id = line.get("lot_id") or line.get("lot")
+        if lot_id:
+            # a lot is referenced by its id; a barcode alone is not a lot
+            lot = self.conn.execute("SELECT id, item_id FROM lot WHERE id = ?",
+                                    (lot_id,)).fetchone()
+            if lot is None:
+                raise EngineError("no_lot", f"unknown lot {lot_id}")
+            if lot["item_id"] != item["id"]:
+                raise EngineError("bad_lot", "lot does not belong to this item",
+                                  {"lot_id": lot_id, "item": item["code"]})
+            lot_id = lot["id"]
+        src = line.get("from_location_id") or line.get("from_location") or line.get("from")
+        dst = line.get("to_location_id") or line.get("to_location") or line.get("to")
+        if line.get("location"):
+            dst = line["location"]
+        supplier_id = line.get("lot_supplier_id") or line.get("supplier_id")
+        return {
+            "item_id": item["id"],
+            "lot_id": lot_id,
+            "lot_barcode": (line.get("lot_barcode") or line.get("barcode") or "").strip() or None,
+            "lot_production_date": line.get("lot_production_date") or line.get("production_date"),
+            "lot_expiry_date": line.get("lot_expiry_date") or line.get("expiry_date"),
+            "lot_supplier_id": supplier_id,
+            "lot_allow_duplicate": 1 if line.get("lot_allow_duplicate")
+            or line.get("allow_duplicate") else 0,
+            "from_location_id": self.location(src)["id"] if src else None,
+            "to_location_id": self.location(dst)["id"] if dst else None,
+            "qty": line.get("qty"),
+            "counted_qty": line.get("counted_qty"),
+            "note": line.get("note"),
+        }
+
+    def _lot_from_line(self, line, doc, *, create_if_missing=False):
+        """Resolve a line's lot, creating it from its identity when allowed.
+
+        Returns (lot_id, created). A receipt or a count may create the lot it
+        names, so the document is what brings the lot into existence.
+        """
+        if line["lot_id"]:
+            lot = self.conn.execute("SELECT * FROM lot WHERE id = ?", (line["lot_id"],)).fetchone()
+            if lot is None or lot["item_id"] != line["item_id"]:
+                raise EngineError("bad_lot", "lot does not belong to this item",
+                                  {"line": line["line_no"], "lot_id": line["lot_id"]})
+            return lot["id"], False
+
+        barcode = (line["lot_barcode"] or "").strip()
+        prod = line["lot_production_date"]
+        if not barcode or not prod:
+            raise EngineError(
+                "no_lot",
+                "line needs a lot id, or a barcode and production date to identify one",
+                {"line": line["line_no"]})
+        item = self.item(line["item_id"])
+        exp = self.derive_expiry(item, prod, line["lot_expiry_date"])
+        existing = self.lots_by_identity(barcode, prod, exp.isoformat())
+        if existing and not line["lot_allow_duplicate"]:
+            if len(existing) > 1:
+                raise EngineError(
+                    "lot_ambiguous",
+                    "more than one lot carries this identity; choose one explicitly",
+                    {"lots": [r["id"] for r in existing],
+                     "barcode": barcode, "production": prod, "expiry": exp.isoformat()})
+            return existing[0]["id"], False
+        if not create_if_missing:
+            raise EngineError(
+                "no_lot",
+                "no lot with this identity, and this document type cannot create one",
+                {"barcode": barcode, "production": prod, "expiry": exp.isoformat()})
+        lot_id = self.create_lot(
+            item["id"], barcode, prod, exp.isoformat(),
+            supplier_id=line["lot_supplier_id"],
+            received_on=doc["business_date"],
+            allow_duplicate=bool(line["lot_allow_duplicate"]))
+        return lot_id, True
+
+    def post_document(self, document_id) -> sqlite3.Row:
+        doc = self._document_row(document_id)
+        if doc["status"] == "posted":
+            return doc
+        if doc["status"] != "draft":
+            raise EngineError("not_postable", f"document is {doc['status']}")
+
+        with transaction(self.conn):
+            # re-read under the write lock, then plan against the locked ledger
+            doc = self._document_row(document_id)
+            if doc["status"] != "draft":
+                raise EngineError("not_postable", f"document is {doc['status']}")
+            lines = self.conn.execute(
+                "SELECT * FROM document_line WHERE document_id = ? ORDER BY line_no",
+                (document_id,),
+            ).fetchall()
+            moves = []
+            line_updates = []
+            alerts = []
+            if doc["doc_type"] == "receipt":
+                moves, line_updates = self._plan_receipt(doc, lines)
+            elif doc["doc_type"] == "transfer":
+                moves = self._plan_transfer(doc, lines)
+            elif doc["doc_type"] == "issue":
+                moves, alerts = self._plan_issue(doc, lines)
+            elif doc["doc_type"] == "count":
+                moves, line_updates = self._plan_count(doc, lines)
+            elif doc["doc_type"] == "reversal":
+                moves = self._plan_reversal(doc)
+            for m in moves:
+                self.conn.execute(
+                    "INSERT INTO stock_move (id,document_id,line_id,item_id,lot_id,"
+                    "from_location_id,to_location_id,qty,moved_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (new_id("mv_"), document_id, m.get("line_id"), m["item_id"], m["lot_id"],
+                     m.get("from_location_id"), m.get("to_location_id"), m["qty"], now_utc()),
+                )
+            if doc["doc_type"] == "count":
+                self._allocate(doc, lines, moves)
+            for alert in alerts:
+                self.conn.execute(
+                    "INSERT INTO document_alert (id,document_id,line_id,lot_id,code,message,"
+                    "created_at) VALUES (?,?,?,?,?,?,?)",
+                    (new_id("al_"), document_id, alert.get("line_id"), alert.get("lot_id"),
+                     alert["code"], alert["message"], now_utc()))
+            for line_id, values in line_updates:
+                columns = ", ".join(f"{col} = ?" for col in values)
+                self.conn.execute(
+                    f"UPDATE document_line SET {columns} WHERE id = ?",
+                    (*values.values(), line_id),
+                )
+            self.conn.execute(
+                "UPDATE document SET status = 'posted', posted_at = ? WHERE id = ?",
+                (now_utc(), document_id),
+            )
+            if doc["doc_type"] == "reversal":
+                self.conn.execute(
+                    "UPDATE document SET status = 'reversed' WHERE id = ?",
+                    (doc["reverses_document_id"],),
+                )
+        return self._document_row(document_id)
+
+    # ------------------------------------------------------------- plan: types
+    def _available(self, lot_id, location_id, pending=None) -> float:
+        row = self.conn.execute(
+            "SELECT qty FROM v_lot_location WHERE lot_id = ? AND location_id = ?",
+            (lot_id, location_id),
+        ).fetchone()
+        qty = float(row["qty"]) if row else 0.0
+        if pending:
+            qty -= pending.get((lot_id, location_id), 0.0)
+        return qty
+
+    def _loc(self, location_id) -> sqlite3.Row:
+        if not location_id:
+            raise EngineError("no_location", "line is missing a location")
+        return self.location(location_id)
+
+    def _plan_receipt(self, doc, lines):
+        if not (doc["reason"] or "").strip():
+            raise EngineError("no_reason", "a receipt needs a reason")
+        moves, updates = [], []
+        for line in lines:
+            to_loc = self._loc(line["to_location_id"])
+            if not to_loc["is_internal"]:
+                raise EngineError("bad_location", "a receipt must land in an internal location",
+                                  {"location": to_loc["code"]})
+            qty = float(line["qty"])
+            if qty <= 0:
+                raise EngineError("bad_qty", "receipt quantity must be positive",
+                                  {"line": line["line_no"]})
+            lot_id, created = self._lot_from_line(line, doc, create_if_missing=True)
+            if created:
+                updates.append((line["id"], {"lot_id": lot_id}))
+            src = line["from_location_id"]
+            if src:
+                src_loc = self._loc(src)
+                if src_loc["is_internal"]:
+                    raise EngineError("bad_location",
+                                      "a receipt comes from outside the warehouse",
+                                      {"from": src_loc["code"]})
+            else:
+                src = self.external_location_id("supplier")
+            moves.append({"item_id": line["item_id"], "lot_id": lot_id,
+                          "from_location_id": src, "to_location_id": to_loc["id"], "qty": qty,
+                          "line_id": line["id"]})
+        return moves, updates
+
+    def _plan_transfer(self, doc, lines):
+        if not (doc["reason"] or "").strip():
+            raise EngineError("no_reason", "a transfer needs a reason")
+        moves = []
+        alerts = []
+        pending: dict[tuple[str, str], float] = {}
+        for line in lines:
+            src = self._loc(line["from_location_id"])
+            dst = self._loc(line["to_location_id"])
+            if not src["is_internal"] or not dst["is_internal"]:
+                raise EngineError("bad_location", "transfers stay inside the warehouse",
+                                  {"from": src["code"], "to": dst["code"]})
+            if src["id"] == dst["id"]:
+                raise EngineError("same_location", "transfer source and destination are the same",
+                                  {"location": src["code"]})
+            qty = float(line["qty"])
+            if qty <= 0:
+                raise EngineError("bad_qty", "transfer quantity must be positive",
+                                  {"line": line["line_no"]})
+            lot_id = line["lot_id"]
+            if not lot_id:
+                raise EngineError("no_lot", "transfer line needs a lot",
+                                  {"line": line["line_no"]})
+            avail = self._available(lot_id, src["id"], pending)
+            if avail + 1e-9 < qty:
+                raise EngineError(
+                    "insufficient_stock",
+                    "not enough of this lot at the source location",
+                    {"lot_id": lot_id, "location": src["code"], "available": avail,
+                     "requested": qty},
+                )
+            pending[(lot_id, src["id"])] = pending.get((lot_id, src["id"]), 0.0) + qty
+            moves.append({"item_id": line["item_id"], "lot_id": lot_id,
+                          "from_location_id": src["id"], "to_location_id": dst["id"],
+                          "qty": qty, "line_id": line["id"]})
+        return moves
+
+    def _plan_issue(self, doc, lines):
+        if not doc["reason"] or doc["reason"] not in OUTBOUND_REASONS:
+            raise EngineError("no_reason", "an issue needs a reason",
+                              {"allowed": sorted(OUTBOUND_REASONS)})
+        moves = []
+        alerts = []
+        pending: dict[tuple[str, str], float] = {}
+        for line in lines:
+            src = self._loc(line["from_location_id"])
+            dst = self._loc(line["to_location_id"])
+            if not src["is_internal"]:
+                raise EngineError("bad_location", "an issue leaves an internal location",
+                                  {"from": src["code"]})
+            if dst["is_internal"]:
+                raise EngineError("bad_location", "an issue goes to a non-internal destination",
+                                  {"to": dst["code"]})
+            qty = float(line["qty"])
+            if qty <= 0:
+                raise EngineError("bad_qty", "issue quantity must be positive",
+                                  {"line": line["line_no"]})
+            lot = self.conn.execute("SELECT * FROM lot WHERE id = ?", (line["lot_id"],)).fetchone()
+            if lot is None:
+                raise EngineError("no_lot", "issue line needs a lot", {"line": line["line_no"]})
+            if doc["reason"] == "sale":
+                alerts.extend(self._sellability_alerts(lot, doc["business_date"],
+                                                       line_id=line["id"]))
+            avail = self._available(lot["id"], src["id"], pending)
+            if avail + 1e-9 < qty:
+                raise EngineError(
+                    "insufficient_stock",
+                    "not enough of this lot at the source location",
+                    {"lot_id": lot["id"], "location": src["code"], "available": avail,
+                     "requested": qty},
+                )
+            pending[(lot["id"], src["id"])] = pending.get((lot["id"], src["id"]), 0.0) + qty
+            moves.append({"item_id": line["item_id"], "lot_id": lot["id"],
+                          "from_location_id": src["id"], "to_location_id": dst["id"],
+                          "qty": qty, "line_id": line["id"]})
+        return moves, alerts
+
+    def _allocate(self, doc, lines, moves) -> None:
+        """The first count on a product turns its Odoo total into lot stock."""
+        for line in lines:
+            pool = self.conn.execute("SELECT * FROM item_stock WHERE item_id = ?",
+                                     (line["item_id"],)).fetchone()
+            if pool is None or pool["qty"] <= 0:
+                continue
+            added = sum(m["qty"] for m in moves
+                        if m.get("line_id") == line["id"] and m.get("to_location_id"))
+            if added <= 0:
+                continue
+            take = min(added, pool["qty"])
+            self.conn.execute("UPDATE item_stock SET qty = qty - ? WHERE item_id = ?",
+                              (take, line["item_id"]))
+            self.conn.execute(
+                "INSERT INTO allocation (id,document_id,item_id,lot_id,qty,created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (new_id("alc_"), doc["id"], line["item_id"], line["lot_id"], take, now_utc()))
+
+    def unallocated(self, item_id) -> float:
+        row = self.conn.execute("SELECT qty FROM item_stock WHERE item_id = ?",
+                                (item_id,)).fetchone()
+        return float(row["qty"]) if row else 0.0
+
+    def _sellability_alerts(self, lot, business_date: str, line_id=None) -> list[dict]:
+        """Selling a lot past its dates is allowed; the operator sees why."""
+        day = parse_date(business_date)
+        exp = parse_date(lot["expiry_date"])
+        alerts = []
+        if exp < day:
+            alerts.append({"code": "lot_expired", "lot_id": lot["id"], "line_id": line_id,
+                           "message": f"expired {lot['expiry_date']}"})
+            return alerts
+        snap = loads(lot["policy_snapshot"] or "{}")
+        min_remaining = snap.get("min_remaining_days") or 0
+        if min_remaining and (exp - day).days < min_remaining:
+            alerts.append({"code": "short_remaining_life", "lot_id": lot["id"],
+                           "line_id": line_id,
+                           "message": f"{(exp - day).days} days left, policy wants {min_remaining}"})
+        return alerts
+
+    def _plan_count(self, doc, lines):
+        if not (doc["reason"] or "").strip():
+            raise EngineError("no_reason", "a count needs a reason")
+        moves = []
+        updates = []
+        pending: dict[tuple[str, str], float] = {}
+        for line in lines:
+            loc = self._loc(line["to_location_id"] or line["from_location_id"])
+            if not loc["is_internal"]:
+                raise EngineError("bad_location", "counts happen inside the warehouse",
+                                  {"location": loc["code"]})
+            lot_id, created = self._lot_from_line(line, doc, create_if_missing=True)
+            counted = line["counted_qty"]
+            if counted is None:
+                raise EngineError("no_count", "count line needs counted_qty",
+                                  {"line": line["line_no"]})
+            counted = float(counted)
+            if counted < 0:
+                raise EngineError("bad_qty", "counted quantity cannot be negative",
+                                  {"line": line["line_no"]})
+            system = self._available(lot_id, loc["id"], pending)
+            delta = counted - system
+            values = {"counted_qty": counted, "system_qty": system, "qty": delta}
+            if created:
+                values["lot_id"] = lot_id
+            updates.append((line["id"], values))
+            if abs(delta) < 1e-9:
+                continue
+            if delta > 0:
+                moves.append({"item_id": line["item_id"], "lot_id": lot_id,
+                              "from_location_id": self.adjustment_location_id(),
+                              "to_location_id": loc["id"], "qty": delta,
+                              "line_id": line["id"]})
+            else:
+                moves.append({"item_id": line["item_id"], "lot_id": lot_id,
+                              "from_location_id": loc["id"],
+                              "to_location_id": self.adjustment_location_id(),
+                              "qty": -delta, "line_id": line["id"]})
+            pending[(lot_id, loc["id"])] = pending.get((lot_id, loc["id"]), 0.0) + delta
+        return moves, updates
+
+    def _plan_reversal(self, doc):
+        if not (doc["reason"] or "").strip():
+            raise EngineError("no_reason", "a reversal needs a reason")
+        original = self._document_row(doc["reverses_document_id"])
+        if original["status"] != "posted":
+            raise EngineError("not_reversible",
+                              "only a posted document can be reversed",
+                              {"document": original["number"], "status": original["status"]})
+        if original["doc_type"] == "reversal":
+            raise EngineError("not_reversible", "a reversal cannot itself be reversed")
+        moves = self.conn.execute(
+            "SELECT * FROM stock_move WHERE document_id = ? ORDER BY id", (original["id"],)
+        ).fetchall()
+        if not moves:
+            raise EngineError("not_reversible", "the document moved no stock")
+        inverse = []
+        pending: dict[tuple[str, str], float] = {}
+        for m in moves:
+            # The inverse move takes stock out of wherever the original put it.
+            # Only an internal location holds real stock; the supplier or the
+            # customer side of a move is the outside world and cannot run out.
+            src_is_internal = False
+            if m["to_location_id"]:
+                src_is_internal = bool(self.location(m["to_location_id"])["is_internal"])
+            if src_is_internal:
+                key = (m["lot_id"], m["to_location_id"])
+                avail = self._available(m["lot_id"], m["to_location_id"], pending)
+                if avail + 1e-9 < m["qty"]:
+                    raise EngineError(
+                        "reversal_would_go_negative",
+                        "stock from this document has already moved on; reverse the later "
+                        "documents first",
+                        {"document": original["number"], "lot_id": m["lot_id"],
+                         "location_id": m["to_location_id"], "available": avail,
+                         "needed": m["qty"]},
+                    )
+                pending[key] = pending.get(key, 0.0) + m["qty"]
+            inverse.append({
+                "item_id": m["item_id"], "lot_id": m["lot_id"],
+                "from_location_id": m["to_location_id"],
+                "to_location_id": m["from_location_id"],
+                "qty": m["qty"], "line_id": None,
+            })
+        return inverse
+
+    def external_location_id(self, kind: str) -> str:
+        codes = {"supplier": ("SUPPLIER", "Suppliers (external)"),
+                 "customer": ("CUSTOMER", "Customers (external)"),
+                 "scrap": ("SCRAP-EXT", "Scrap (external)")}
+        code, name = codes[kind]
+        row = self.conn.execute("SELECT id FROM location WHERE code = ?", (code,)).fetchone()
+        if row:
+            return row["id"]
+        return self.add_location(code, kind, name=name)
+
+    def _discard_draft(self, document_id) -> None:
+        """A document that failed to post leaves nothing behind, number included."""
+        doc = self._document_row(document_id)
+        if doc["status"] != "draft":
+            return
+        with transaction(self.conn):
+            self.conn.execute("DELETE FROM document_line WHERE document_id = ?", (document_id,))
+            self.conn.execute("DELETE FROM document WHERE id = ?", (document_id,))
+            year = doc["business_date"][:4]
+            seq = int(doc["number"].rsplit("-", 1)[1])
+            row = self.conn.execute(
+                "SELECT next_no FROM doc_sequence WHERE doc_type = ? AND year = ?",
+                (doc["doc_type"], year)).fetchone()
+            if row and row["next_no"] == seq + 1:
+                self.conn.execute(
+                    "UPDATE doc_sequence SET next_no = ? WHERE doc_type = ? AND year = ?",
+                    (seq, doc["doc_type"], year))
+
+    def _post_or_cleanup(self, document_id, post: bool) -> sqlite3.Row:
+        if not post:
+            return self._document_row(document_id)
+        try:
+            return self.post_document(document_id)
+        except Exception:
+            self._discard_draft(document_id)
+            raise
+
+    def adjustment_location_id(self) -> str:
+        row = self.conn.execute("SELECT id FROM location WHERE kind = 'adjustment' LIMIT 1").fetchone()
+        if row is None:
+            return self.add_location("ADJ", "adjustment", name="Count adjustment")
+        return row["id"]
+
+    # ----------------------------------------------------------- convenience
+    def receive(self, author, business_date, lines, *, reason=None, idempotency_key=None,
+                source_ref=None, post=True) -> sqlite3.Row:
+        """A receipt that creates its lots while posting.
+
+        Each line may carry lot_id, or barcode + production_date (+ expiry_date,
+        supplier_id). A lot is reused when its identity already exists, unless
+        allow_duplicate is set. Nothing exists until the document is posted.
+        """
+        if idempotency_key:
+            hit = self.conn.execute("SELECT id FROM document WHERE idempotency_key = ?",
+                                    (idempotency_key,)).fetchone()
+            if hit:
+                return self.post_document(hit["id"])
+        resolved = []
+        for line in lines:
+            line = dict(line)
+            if float(line.get("qty") or 0) <= 0:
+                raise EngineError("bad_qty", "receipt quantity must be positive")
+            dest = self.location(line.get("to") or line.get("to_location")
+                                 or line.get("location") or "")
+            if not dest["is_internal"]:
+                raise EngineError("bad_location", "a receipt must land in an internal location",
+                                  {"location": dest["code"]})
+            item = self.item(line.get("item") or line.get("item_id"))
+            if not line.get("lot_id"):
+                line["barcode"] = line.get("barcode") or item["code"]
+                if not line.get("production_date"):
+                    raise EngineError("no_lot", "receipt line needs a lot or a production date")
+                # the expiry is derived now so the line records the identity it
+                # will post; the lot itself is created at posting
+                line["expiry_date"] = self.derive_expiry(
+                    item, line["production_date"], line.get("expiry_date"),
+                    line.get("policy_id")).isoformat()
+            resolved.append(line)
+        doc_id = self.create_document("receipt", author, business_date, resolved,
+                                      reason=reason, idempotency_key=idempotency_key,
+                                      source_ref=source_ref)
+        return self._post_or_cleanup(doc_id, post)
+
+    def receipt(self, author, business_date, lines, *, reason=None, idempotency_key=None,
+                source_ref=None, post=True) -> sqlite3.Row:
+        doc_id = self.create_document("receipt", author, business_date, lines,
+                                      reason=reason, idempotency_key=idempotency_key,
+                                      source_ref=source_ref)
+        return self._post_or_cleanup(doc_id, post)
+
+    def transfer(self, author, business_date, lines, *, reason=None, idempotency_key=None,
+                 source_ref=None, post=True) -> sqlite3.Row:
+        doc_id = self.create_document("transfer", author, business_date, lines,
+                                      reason=reason, idempotency_key=idempotency_key,
+                                      source_ref=source_ref)
+        return self._post_or_cleanup(doc_id, post)
+
+    def issue(self, author, business_date, lines, *, reason, idempotency_key=None,
+              source_ref=None, post=True) -> sqlite3.Row:
+        doc_id = self.create_document("issue", author, business_date, lines,
+                                      reason=reason, idempotency_key=idempotency_key,
+                                      source_ref=source_ref)
+        return self._post_or_cleanup(doc_id, post)
+
+    def count(self, author, business_date, lines, *, reason=None, idempotency_key=None,
+              post=True) -> sqlite3.Row:
+        doc_id = self.create_document("count", author, business_date, lines,
+                                      reason=reason, idempotency_key=idempotency_key)
+        return self._post_or_cleanup(doc_id, post)
+
+    def reverse(self, document_id, author, business_date, *, reason, post=True) -> sqlite3.Row:
+        doc_id = self.create_document("reversal", author, business_date, [],
+                                      reason=reason, reverses_document_id=document_id)
+        return self._post_or_cleanup(doc_id, post)
+
+
+"""Read side: balances, scan, expiry and supplier-return worklists."""
+
+from datetime import timedelta
+
+
+
+class Queries:
+    def __init__(self, conn):
+        self.conn = conn
+
+    # -------------------------------------------------------------- balances
+    def lot_balance(self, lot_id) -> dict[str, float]:
+        rows = self.conn.execute(
+            "SELECT l.code, b.qty FROM v_lot_location b JOIN location l ON l.id = b.location_id "
+            "WHERE b.lot_id = ? AND l.is_internal = 1 ORDER BY l.code",
+            (lot_id,),
+        ).fetchall()
+        return {r["code"]: r["qty"] for r in rows}
+
+    def lot_total(self, lot_id) -> float:
+        row = self.conn.execute("SELECT qty FROM v_lot_total WHERE lot_id = ?", (lot_id,)).fetchone()
+        return float(row["qty"]) if row else 0.0
+
+    def item_total(self, item_ref) -> float:
+        item = self.conn.execute("SELECT id, code FROM item WHERE code = ? OR id = ?",
+                                 (item_ref, item_ref)).fetchone()
+        if item is None:
+            raise EngineError("no_item", f"unknown item {item_ref}")
+        row = self.conn.execute("SELECT qty FROM v_item_total WHERE item_id = ?",
+                                (item["id"],)).fetchone()
+        return float(row["qty"]) if row else 0.0
+
+    def balances(self, *, item=None, location=None, include_zero=False) -> list[dict]:
+        sql = ("SELECT i.code AS item, i.name AS item_name, l.barcode, l.id AS lot_id, "
+               "l.production_date, l.expiry_date, l.return_due_date, loc.code AS location, "
+               "b.qty, (l.duplicate_of IS NOT NULL) AS is_duplicate "
+               "FROM v_lot_location b JOIN lot l ON l.id = b.lot_id "
+               "JOIN item i ON i.id = l.item_id JOIN location loc ON loc.id = b.location_id "
+               "WHERE loc.is_internal = 1")
+        where, args = [], []
+        if item:
+            where.append("(i.code = ? OR i.id = ?)")
+            args += [item, item]
+        if location:
+            where.append("(loc.code = ? OR loc.id = ?)")
+            args += [location, location]
+        if not include_zero:
+            where.append("b.qty <> 0")
+        if where:
+            sql += " AND " + " AND ".join(where)
+        sql += " ORDER BY i.code, l.expiry_date, loc.code"
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    # ------------------------------------------------------------------ scan
+    def scan(self, barcode, as_of: str | None = None) -> dict:
+        """What the phone shows after a scan: item, its lots, quantities, dates."""
+        barcode = (barcode or "").strip()
+        item = self.conn.execute(
+            "SELECT i.* FROM item_barcode b JOIN item i ON i.id = b.item_id WHERE b.barcode = ?",
+            (barcode,),
+        ).fetchone()
+        lots = self.conn.execute(
+            "SELECT * FROM lot WHERE barcode = ? ORDER BY expiry_date, production_date",
+            (barcode,),
+        ).fetchall()
+        if item is None and not lots:
+            return {"barcode": barcode, "found": False, "item": None, "lots": []}
+        out = []
+        today = parse_date(as_of) if as_of else None
+        for lot in lots:
+            qty = self.lot_total(lot["id"])
+            days_left = (parse_date(lot["expiry_date"]) - today).days if today else None
+            out.append({
+                "lot_id": lot["id"],
+                "barcode": lot["barcode"],
+                "production_date": lot["production_date"],
+                "expiry_date": lot["expiry_date"],
+                "return_due_date": lot["return_due_date"],
+                "qty": qty,
+                "days_to_expiry": days_left,
+                "expired": (days_left is not None and days_left < 0),
+                "duplicate": lot["duplicate_of"] is not None,
+                "locations": self.lot_balance(lot["id"]),
+            })
+        return {
+            "barcode": barcode,
+            "found": True,
+            "item": dict(item) if item else None,
+            "lots": out,
+            "duplicate_count": sum(1 for x in out if x["duplicate"]),
+        }
+
+    def product_view(self, barcode: str) -> dict:
+        """A product as the phone shows it: the Odoo total, the register lots.
+
+        Before the first count the total is unallocated: no per-lot quantity is
+        invented. After it, each lot shows what the count put on it and the
+        rest of the total stays unallocated until it is counted too.
+        """
+        barcode = (barcode or "").strip()
+        item = self.conn.execute("SELECT * FROM item WHERE code = ?", (barcode,)).fetchone()
+        lots = self.conn.execute(
+            "SELECT * FROM lot WHERE barcode = ? ORDER BY expiry_date, production_date",
+            (barcode,)).fetchall()
+        if item is None and not lots:
+            return {"found": False, "barcode": barcode}
+        item_id = item["id"] if item else (lots[0]["item_id"] if lots else None)
+        pool = self.conn.execute("SELECT * FROM item_stock WHERE item_id = ?",
+                                 (item_id,)).fetchone()
+        unallocated = float(pool["qty"]) if pool else 0.0
+        allocations = self.conn.execute(
+            "SELECT lot_id, SUM(qty) qty FROM allocation WHERE item_id = ? GROUP BY lot_id",
+            (item_id,)).fetchall()
+        allocated_by_lot = {r["lot_id"]: float(r["qty"]) for r in allocations}
+        lot_rows = []
+        allocated_total = 0.0
+        for lot in lots:
+            qty = self.lot_total(lot["id"])
+            allocated_total += qty
+            lot_rows.append({
+                "lot_id": lot["id"], "barcode": lot["barcode"],
+                "production_date": lot["production_date"],
+                "expiry_date": lot["expiry_date"],
+                "return_due_date": lot["return_due_date"],
+                "qty": qty,
+                "allocated": allocated_by_lot.get(lot["id"], 0.0),
+                "duplicate": lot["duplicate_of"] is not None,
+                "locations": self.lot_balance(lot["id"]),
+            })
+        return {
+            "found": True,
+            "barcode": barcode,
+            "item": dict(item) if item else None,
+            "lots": lot_rows,
+            "unallocated": unallocated,
+            "allocated_total": allocated_total,
+            "total": unallocated + allocated_total,
+            "counted": allocated_total > 0 or unallocated <= 0,
+            "source": dict(pool) if pool else None,
+        }
+
+    # ------------------------------------------------------------------ FEFO
+    def fefo(self, item_ref, location=None) -> list[dict]:
+        """Lots with stock, soonest expiry first: what to pick before anything else."""
+        item = self.conn.execute("SELECT id, code FROM item WHERE code = ? OR id = ?",
+                                 (item_ref, item_ref)).fetchone()
+        if item is None:
+            raise EngineError("no_item", f"unknown item {item_ref}")
+        sql = ("SELECT l.id AS lot_id, l.barcode, l.production_date, l.expiry_date, "
+               "l.return_due_date, loc.code AS location, b.qty, "
+               "(l.duplicate_of IS NOT NULL) AS is_duplicate "
+               "FROM v_lot_location b JOIN lot l ON l.id = b.lot_id "
+               "JOIN location loc ON loc.id = b.location_id "
+               "WHERE l.item_id = ? AND b.qty > 0")
+        args = [item["id"]]
+        if location:
+            sql += " AND (loc.code = ? OR loc.id = ?)"
+            args += [location, location]
+        sql += " ORDER BY l.expiry_date, l.production_date, loc.code"
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    # ------------------------------------------------------- expiry / returns
+    def returns_due(self, start: str, end: str, *, min_qty: float = 0.0) -> list[dict]:
+        """Lots whose supplier return window closes between start and end."""
+        rows = self.conn.execute(
+            "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
+            "l.production_date, l.expiry_date, l.return_due_date, t.qty "
+            "FROM lot l JOIN item i ON i.id = l.item_id "
+            "JOIN v_lot_total t ON t.lot_id = l.id "
+            "WHERE l.return_due_date BETWEEN ? AND ? AND t.qty > ? "
+            "ORDER BY l.return_due_date, i.code",
+            (start, end, min_qty),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def must_return_this_week(self, as_of: str, days: int = 7) -> dict:
+        day = parse_date(as_of)
+        week_end = (day + timedelta(days=days)).isoformat()
+        overdue = self.conn.execute(
+            "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
+            "l.return_due_date, t.qty FROM lot l JOIN item i ON i.id = l.item_id "
+            "JOIN v_lot_total t ON t.lot_id = l.id "
+            "WHERE l.return_due_date < ? AND t.qty > 0 ORDER BY l.return_due_date",
+            (as_of,),
+        ).fetchall()
+        due = self.returns_due(as_of, week_end)
+        return {"as_of": as_of, "through": week_end,
+                "due_this_week": [dict(r) for r in due],
+                "overdue": [dict(r) for r in overdue],
+                "units_due": sum(r["qty"] for r in due),
+                "units_overdue": sum(r["qty"] for r in overdue)}
+
+    def expiring(self, as_of: str, within_days: int = 30) -> list[dict]:
+        day = parse_date(as_of)
+        end = (day + timedelta(days=within_days)).isoformat()
+        rows = self.conn.execute(
+            "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
+            "l.expiry_date, l.return_due_date, t.qty, "
+            "(julianday(l.expiry_date) - julianday(?)) AS days_left "
+            "FROM lot l JOIN item i ON i.id = l.item_id "
+            "JOIN v_lot_total t ON t.lot_id = l.id "
+            "WHERE l.expiry_date <= ? AND t.qty > 0 ORDER BY l.expiry_date",
+            (as_of, end),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------- documents
+    def document(self, document_id_or_number) -> dict:
+        doc = self.conn.execute(
+            "SELECT * FROM document WHERE id = ? OR number = ?",
+            (document_id_or_number, document_id_or_number),
+        ).fetchone()
+        if doc is None:
+            raise EngineError("no_document", f"unknown document {document_id_or_number}")
+        lines = self.conn.execute(
+            "SELECT * FROM document_line WHERE document_id = ? ORDER BY line_no", (doc["id"],)
+        ).fetchall()
+        moves = self.conn.execute(
+            "SELECT * FROM stock_move WHERE document_id = ? ORDER BY moved_at", (doc["id"],)
+        ).fetchall()
+        return {"document": dict(doc), "lines": [dict(r) for r in lines],
+                "moves": [dict(r) for r in moves]}
+
+    def documents(self, *, doc_type=None, day=None, limit=50) -> list[dict]:
+        sql = "SELECT * FROM document"
+        where, args = [], []
+        if doc_type:
+            where.append("doc_type = ?")
+            args.append(doc_type)
+        if day:
+            where.append("business_date = ?")
+            args.append(day)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY business_date DESC, number DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def lot_movements(self, lot_id) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT m.moved_at, d.number, d.doc_type, d.author, d.reason, "
+            "f.code AS from_location, t.code AS to_location, m.qty "
+            "FROM stock_move m JOIN document d ON d.id = m.document_id "
+            "LEFT JOIN location f ON f.id = m.from_location_id "
+            "LEFT JOIN location t ON t.id = m.to_location_id "
+            "WHERE m.lot_id = ? ORDER BY m.moved_at, m.rowid",
+            (lot_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ----------------------------------------------------------------- alerts
+    def alerts(self, limit: int = 200) -> list[dict]:
+        """What an operator should see: posted documents that carried a warning."""
+        rows = self.conn.execute(
+            "SELECT a.code, a.message, a.created_at, d.number, d.doc_type, d.author, "
+            "l.barcode, l.expiry_date, i.code AS item, i.name AS item_name "
+            "FROM document_alert a JOIN document d ON d.id = a.document_id "
+            "JOIN lot l ON l.id = a.lot_id JOIN item i ON i.id = l.item_id "
+            "ORDER BY a.created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def alert_counts(self) -> dict:
+        row = self.conn.execute(
+            "SELECT COUNT(*) total, SUM(code = 'lot_expired') expired, "
+            "SUM(code = 'short_remaining_life') short_life FROM document_alert").fetchone()
+        return {"total": row["total"] or 0, "expired": row["expired"] or 0,
+                "short_life": row["short_life"] or 0}
+
+    # --------------------------------------------------------------- integrity
+    def ledger_check(self) -> dict:
+        """Independent checks over the ledger. Empty lists mean clean."""
+        negative = self.conn.execute(
+            "SELECT b.lot_id, l.code, b.qty FROM v_lot_location b "
+            "JOIN location l ON l.id = b.location_id "
+            "WHERE b.qty < 0 AND l.is_internal = 1"
+        ).fetchall()
+        orphan_moves = self.conn.execute(
+            "SELECT m.id FROM stock_move m LEFT JOIN document d ON d.id = m.document_id "
+            "WHERE d.id IS NULL"
+        ).fetchall()
+        draft_moves = self.conn.execute(
+            "SELECT m.id FROM stock_move m JOIN document d ON d.id = m.document_id "
+            "WHERE d.status = 'draft'"
+        ).fetchall()
+        bad_status = self.conn.execute(
+            "SELECT id, number FROM document WHERE status = 'posted' AND posted_at IS NULL"
+        ).fetchall()
+        reversed_without_reversal = self.conn.execute(
+            "SELECT d.id, d.number FROM document d WHERE d.status = 'reversed' "
+            "AND NOT EXISTS (SELECT 1 FROM document r WHERE r.reverses_document_id = d.id "
+            "AND r.status = 'posted')"
+        ).fetchall()
+        zero_move = self.conn.execute("SELECT id FROM stock_move WHERE qty <= 0").fetchall()
+        duplicates = self.conn.execute(
+            "SELECT identity_key, COUNT(*) n FROM lot GROUP BY identity_key HAVING COUNT(*) > 1"
+        ).fetchall()
+        return {
+            "negative_balances": [dict(r) for r in negative],
+            "moves_without_document": [r["id"] for r in orphan_moves],
+            "moves_on_draft_documents": [r["id"] for r in draft_moves],
+            "posted_without_time": [r["number"] for r in bad_status],
+            "reversed_without_reversal_document": [r["number"] for r in reversed_without_reversal],
+            "non_positive_moves": [r["id"] for r in zero_move],
+            "duplicate_lot_identities": [dict(r) for r in duplicates],
+            "ok": not (negative or orphan_moves or draft_moves or bad_status
+                       or reversed_without_reversal or zero_move),
+        }
+
+
+"""MADFC phone screens: a small server over the imported engine copy.
+
+    python3 -m madfc.web [db-path] [port]
+
+Arabic first, RTL, built for a phone held in one hand at a shelf. Every search
+box has a scan button; every list item opens the lot.
+"""
+
+import json
+import os
+import sys
+import urllib.parse
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+DB_PATH = os.environ.get("MADFC_DB", "/tmp/madfc.db")
+SEED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed.json.gz")
+TOKEN = os.environ.get("MADFC_TOKEN", "")
+ZONES = ["DC", "Exp", "FC"]
+
+CSS = """
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;background:#0f172a;color:#e8eefc}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:520px;margin:0 auto;padding:0 14px 96px}
+header{position:sticky;top:0;z-index:5;background:#111c33;border-bottom:1px solid #22314f;padding:12px 14px}
+header .row{display:flex;align-items:center;gap:10px;max-width:520px;margin:0 auto}
+.logo{font-weight:700;font-size:17px}
+.logo small{display:block;font-weight:400;font-size:11px;color:#8ea4c8}
+.card{background:#16213a;border:1px solid #22314f;border-radius:14px;padding:14px;margin:12px 0}
+.card h2{margin:0 0 10px;font-size:15px;color:#a9bde0;font-weight:600}
+.search{display:flex;gap:8px}
+.search input{flex:1;font-size:17px;padding:14px;border-radius:12px;border:1px solid #2c3d5f;background:#0d1628;color:#fff}
+button,.btn{font-size:17px;padding:14px 16px;border-radius:12px;border:0;background:#2563eb;color:#fff;font-weight:600;display:inline-block;text-align:center}
+.btn.scan{background:#0e7490;min-width:74px}
+.btn.ghost{background:#1d2b47;color:#cfe0ff}
+.btn.warn{background:#b45309}
+.btn.danger{background:#b91c1c}
+.btn.big{display:block;width:100%;margin:10px 0;font-size:18px;padding:18px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+label{display:block;font-size:13px;color:#9fb3d6;margin:10px 0 6px}
+input,select{width:100%;font-size:17px;padding:14px;border-radius:12px;border:1px solid #2c3d5f;background:#0d1628;color:#fff}
+.muted{color:#8ea4c8;font-size:13px}
+.pill{display:inline-block;font-size:12px;padding:4px 9px;border-radius:999px;background:#1d2b47;color:#bcd0f0;margin:0 0 0 6px}
+.pill.red{background:#7f1d1d;color:#fecaca}
+.pill.amber{background:#78350f;color:#fde68a}
+.pill.green{background:#14532d;color:#bbf7d0}
+.lot{display:block;border:1px solid #22314f;border-radius:12px;padding:12px;margin:10px 0;background:#101a2e}
+.lot .top{display:flex;justify-content:space-between;align-items:baseline}
+.qty{font-size:22px;font-weight:700}
+.alert{background:#3b1d1d;border:1px solid #7f1d1d;color:#fecaca;border-radius:12px;padding:12px;margin:12px 0;font-size:14px}
+.ok{background:#0f2f22;border:1px solid #14532d;color:#bbf7d0;border-radius:12px;padding:12px;margin:12px 0;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:9px 4px;border-bottom:1px solid #1f2d49;text-align:right}
+th{color:#8ea4c8;font-weight:600;font-size:12px}
+nav{position:fixed;bottom:0;left:0;right:0;background:#111c33;border-top:1px solid #22314f;display:flex}
+nav a{flex:1;text-align:center;padding:12px 4px;font-size:12px;color:#9fb3d6}
+nav a b{display:block;font-size:19px;font-weight:400}
+h1{font-size:20px;margin:16px 0 4px}
+"""
+
+
+def esc(value) -> str:
+    return (str(value) if value is not None else "").replace("&", "&amp;").replace(
+        "<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def page(title: str, body: str, back: str = "/") -> str:
+    return f"""<!doctype html><html lang="en" dir="ltr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>{esc(title)}</title><style>{CSS}</style></head><body>
+<header><div class="row"><a href="{esc(back)}" class="btn ghost">Back</a>
+<div class="logo">Madfc warehouse<small>inventory</small></div></div></header>
+<div class="wrap">{body}</div>
+<nav><a href="/"><b>⌂</b>Home</a><a href="/alerts"><b>⚠</b>Alerts</a>
+<a href="/?focus=scan"><b>▣</b>Scan</a><a href="/receive"><b>＋</b>Receive</a></nav>
+</body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "madfc/0.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _db(self):
+        conn = connect(DB_PATH)
+        return conn, Engine(conn), Queries(conn)
+
+    def _send(self, body: str, status: int = 200, ctype: str = "text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, payload, status=200):
+        self._send(json.dumps(payload, ensure_ascii=False), status,
+                   "application/json; charset=utf-8")
+
+    def _redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.end_headers()
+
+    def _form(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+    def _allowed(self) -> bool:
+        if not TOKEN:
+            return True
+        cookie = self.headers.get("Cookie") or ""
+        return f"madfc={TOKEN}" in cookie
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if TOKEN and path.startswith("/d/"):
+            if path.rstrip("/") == f"/d/{TOKEN}":
+                self.send_response(303)
+                self.send_header("Set-Cookie", f"madfc={TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            self._send(page("Not found", "<p class='card'>Page not found</p>"), 404)
+            return
+        if not self._allowed():
+            self._send(page("Not found", "<p class='card'>Page not found</p>"), 404)
+            return
+        conn, e, q = self._db()
+        try:
+            if path == "/":
+                self._send(page("Madfc", self.home(q, query)))
+            elif path == "/scan":
+                barcode = (query.get("barcode") or [""])[0].strip()
+                self._send(page("Scan", self.scan(e, q, barcode)))
+            elif path == "/lot":
+                self._send(page("Lot", self.lot_page(e, q, query)))
+            elif path == "/receive":
+                self._send(page("Receive", self.receive_form(e, q, query)))
+            elif path == "/issue":
+                self._send(page("Issue", self.issue_form(e, q, query)))
+            elif path == "/count":
+                self._send(page("Count", self.count_form(e, q, query)))
+            elif path == "/correct":
+                self._send(page("Correct lot", self.correct_form(e, q, query)))
+            elif path == "/alerts":
+                self._send(page("Alerts", self.alerts_page(e, q)))
+            elif path == "/api/search":
+                self._json(self.search(e, q, (query.get("q") or [""])[0]))
+            else:
+                self._send(page("Not found", "<p class='card'>Page not found</p>"), 404)
+        except EngineError as exc:
+            self._send(page("Error", f"<div class='alert'>{esc(exc.code)}: {esc(exc.message)}</div>"),
+                       400)
+        finally:
+            conn.close()
+
+    def do_POST(self):
+        if not self._allowed():
+            self._json({"error": "not found"}, 404)
+            return
+        path = urllib.parse.urlparse(self.path).path
+        form = self._form()
+        conn, e, q = self._db()
+        try:
+            if path == "/api/receive":
+                barcode = form.get("barcode", "").strip()
+                doc = e.receive(form.get("author") or "team", form.get("date") or local_today(), [{
+                    "item": form.get("item") or barcode,
+                    "barcode": barcode,
+                    "production_date": form.get("production", ""),
+                    "expiry_date": form.get("expiry", ""),
+                    "qty": float(form.get("qty") or 0),
+                    "to": form.get("location") or "DC",
+                }], reason=form.get("reason") or "receipt", source_ref="phone")
+                self._redirect(f"/lot?barcode={urllib.parse.quote(barcode)}&posted={doc['number']}")
+            elif path == "/api/issue":
+                doc = e.issue(form.get("author") or "team", form.get("date") or local_today(), [{
+                    "item": form.get("item"), "lot_id": form.get("lot", ""),
+                    "from": form.get("from") or "DC",
+                    "to": form.get("to") or "CUSTOMER",
+                    "qty": float(form.get("qty") or 0),
+                }], reason=form.get("reason") or "sale")
+                self._redirect(f"/lot?barcode={urllib.parse.quote(form.get('barcode',''))}"
+                               f"&posted={doc['number']}")
+            elif path == "/api/count":
+                line = {"item": form.get("item"), "location": form.get("location") or "DC",
+                        "counted_qty": float(form.get("counted") or 0)}
+                if form.get("lot"):
+                    line["lot_id"] = form["lot"]
+                else:
+                    line["barcode"] = form.get("barcode", "")
+                    line["production_date"] = form.get("production", "")
+                    line["expiry_date"] = form.get("expiry", "")
+                doc = e.count(form.get("author") or "team", form.get("date") or local_today(),
+                              [line], reason=form.get("reason") or "count")
+                self._redirect(f"/lot?barcode={urllib.parse.quote(form.get('barcode',''))}"
+                               f"&posted={doc['number']}")
+            elif path == "/api/correct":
+                result = self.correct(e, form)
+                self._redirect(f"/lot?barcode={urllib.parse.quote(form.get('barcode',''))}"
+                               f"&posted={urllib.parse.quote(result)}")
+            else:
+                self._json({"error": "unknown endpoint"}, 404)
+        except EngineError as exc:
+            self._json({"error": exc.code, "message": exc.message, "detail": exc.detail}, 400)
+        except ValueError as exc:
+            self._json({"error": "bad_value", "message": str(exc)}, 400)
+        finally:
+            conn.close()
+
+    # -------------------------------------------------------------------- views
+    def home(self, q, query) -> str:
+        counts = q.alert_counts()
+        expiring = q.expiring(local_today(), within_days=7)
+        returns = q.must_return_this_week(local_today())
+        docs = q.documents(limit=5)
+        focus = "autofocus" if (query.get("focus") or [""])[0] == "scan" else ""
+        rows = "".join(
+            f"<tr><td>{esc(d['number'])}</td><td>{esc(d['doc_type'])}</td>"
+            f"<td>{esc(d['author'])}</td><td>{esc(d['status'])}</td></tr>" for d in docs)
+        return f"""
+<div class="card"><h2>Search or scan</h2>
+<form class="search" action="/scan" method="get">
+<input name="barcode" placeholder="Item name or barcode" {focus} autocomplete="off">
+<button class="btn scan" type="submit">▣ Scan</button></form>
+<div class="muted">Type two letters to see items</div>
+<div id="results"></div></div>
+<div class="grid">
+<a class="btn big" href="/receive">＋ Receive</a>
+<a class="btn big warn" href="/?focus=scan">− Issue</a>
+<a class="btn big ghost" href="/count">▤ Count</a>
+<a class="btn big ghost" href="/alerts">⚠ Alerts</a>
+</div>
+<div class="card"><h2>Alerts</h2>
+<div class="muted">Issued after expiry: {counts['expired']} · Below minimum shelf life: {counts['short_life']}</div>
+<div class="muted">Expiring within 7 days: {len(expiring)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div>
+</div>
+<div class="card"><h2>Recent documents</h2><table>
+<tr><th>Number</th><th>Type</th><th>Author</th><th>Status</th></tr>{rows}</table></div>
+<script>
+const box=document.querySelector('input[name=barcode]'), out=document.getElementById('results');
+let t; box.addEventListener('input',()=>{{clearTimeout(t);t=setTimeout(async()=>{{
+ const v=box.value.trim(); if(v.length<2){{out.innerHTML='';return;}}
+ const r=await fetch('/api/search?q='+encodeURIComponent(v)); const rows=await r.json();
+ out.innerHTML=rows.map(x=>`<a class="lot" href="/lot?barcode=${{encodeURIComponent(x.barcode)}}">
+ <div class="top"><b>${{x.name}}</b><span class="qty">${{x.qty}}</span></div>
+ <div class="muted">${{x.barcode}} · ${{x.lots}} lots</div></a>`).join('')||'<div class="muted">No results</div>';
+}},200);}});
+</script>"""
+
+    def search(self, e, q, text: str) -> list[dict]:
+        text = (text or "").strip()
+        if len(text) < 2:
+            return []
+        rows = q.conn.execute(
+            "SELECT i.code AS barcode, i.name, COALESCE(SUM(v.qty),0) AS qty, "
+            "COUNT(DISTINCT l.id) AS lots FROM item i "
+            "LEFT JOIN lot l ON l.item_id = i.id LEFT JOIN v_lot_total v ON v.lot_id = l.id "
+            "WHERE i.code LIKE ? OR i.name LIKE ? GROUP BY i.id ORDER BY qty DESC LIMIT 20",
+            (f"%{text}%", f"%{text}%")).fetchall()
+        return [dict(r) for r in rows]
+
+    def scan(self, e, q, barcode: str) -> str:
+        view = q.product_view(barcode)
+        if not view.get("found"):
+            return f"""<div class="card"><h2>New barcode</h2>
+<div class="muted">{esc(barcode)} is not registered. Register it with a receipt or a count.</div>
+<a class="btn big" href="/receive?barcode={urllib.parse.quote(barcode)}">＋ Receive the lot</a>
+<a class="btn big ghost" href="/count?barcode={urllib.parse.quote(barcode)}">▤ Count it on the shelf</a></div>"""
+        item = view["item"] or {}
+        head = f"""<div class="card"><h2>{esc(item.get('name') or barcode)}</h2>
+<div class="muted">{esc(barcode)} · {len(view['lots'])} lots · {esc(item.get('category') or '')}</div>"""
+        if not view["counted"]:
+            head += f"""<div class="alert" style="background:#0b2a3a;border-color:#0e7490;color:#bae6fd">
+Odoo total: <b>{view['total']:g}</b>, unallocated across the lots.
+The first count allocates it. Below are lot dates only, no quantities.</div>"""
+        elif view["unallocated"] > 0:
+            head += f"""<div class="alert">Allocated to lots: {view['allocated_total']:g} ·
+still unallocated: <b>{view['unallocated']:g}</b></div>"""
+        head += f"""<div class="grid"><a class="btn" href="/receive?barcode={urllib.parse.quote(barcode)}">＋ Receive</a>
+<a class="btn ghost" href="/count?barcode={urllib.parse.quote(barcode)}">▤ Count</a></div></div>"""
+        lots = "".join(self.lot_card(lot, view["counted"]) for lot in view["lots"])
+        return head + lots
+
+    def lot_card(self, lot: dict, counted: bool) -> str:
+        pill = ""
+        if lot.get("duplicate"):
+            pill += "<span class='pill amber'>Duplicate</span>"
+        if lot["expiry_date"] < local_today():
+            pill += "<span class='pill red'>Expired</span>"
+        if counted:
+            body = f"<span class='qty'>{lot['qty']:g}</span>"
+            places = " · ".join(f"{k}: {v:g}" for k, v in lot["locations"].items()) or "No stock"
+        else:
+            body = "<span class='pill'>Unallocated</span>"
+            places = "Quantity is known after the first count"
+        issue_link = ""
+        if counted and lot["qty"] > 0:
+            issue_link = (f"<a class='btn warn' href='/issue?lot={esc(lot['lot_id'])}"
+                          f"&barcode={esc(lot['barcode'])}'>− Issue</a>")
+        actions = f"""<div class="grid" style="margin-top:10px">
+<a class="btn ghost" href="/count?lot={esc(lot['lot_id'])}&barcode={esc(lot['barcode'])}">▤ Count</a>
+<a class="btn ghost" href="/correct?lot={esc(lot['lot_id'])}&barcode={esc(lot['barcode'])}">✎ Correct</a>
+{issue_link}</div>"""
+        return f"""<div class="lot"><div class="top"><div>
+<b>Production {esc(lot['production_date'])}</b><div class="muted">Expiry {esc(lot['expiry_date'])}
+· Return {esc(lot['return_due_date'] or '-')} {pill}</div></div>{body}</div>
+<div class="muted">{esc(places)}</div>{actions}</div>"""
+
+    def lot_page(self, e, q, query) -> str:
+        barcode = (query.get("barcode") or [""])[0].strip()
+        posted = (query.get("posted") or [""])[0]
+        banner = f"<div class='ok'>Posted document {esc(posted)}</div>" if posted else ""
+        return banner + self.scan(e, q, barcode)
+
+    def _zone_options(self, q, selected: str = "") -> str:
+        return "".join(
+            f"<option value='{z}'{' selected' if z == selected else ''}>{z}</option>" for z in ZONES)
+
+    def receive_form(self, e, q, query) -> str:
+        barcode = (query.get("barcode") or [""])[0].strip()
+        item = q.conn.execute("SELECT * FROM item WHERE code = ?", (barcode,)).fetchone()
+        name = item["name"] if item else ""
+        return f"""<div class="card"><h2>Receive a lot</h2>
+<form method="post" action="/api/receive">
+<label>Barcode</label><div class="search">
+<input name="barcode" value="{esc(barcode)}" autofocus autocomplete="off">
+<button class="btn scan" type="button" onclick="document.querySelector('[name=barcode]').focus()">▣</button>
+</div>
+<label>Item</label><input value="{esc(name)}" readonly>
+<label>Location</label><select name="location">{self._zone_options(q, 'DC')}</select>
+<label>Production date</label><input type="date" name="production" required>
+<label>Expiry date</label><input type="date" name="expiry">
+<div class="muted">Leave expiry empty and it is derived from the item policy</div>
+<label>Quantity</label><input type="number" name="qty" inputmode="decimal" step="any" required>
+<label>Reason</label><input name="reason" value="Delivery from supplier">
+<input type="hidden" name="item" value="{esc(barcode)}">
+<button class="btn big" type="submit">Post receipt</button>
+</form></div>"""
+
+    def issue_form(self, e, q, query) -> str:
+        lot_id = (query.get("lot") or [""])[0]
+        barcode = (query.get("barcode") or [""])[0]
+        lot = q.conn.execute("SELECT * FROM lot WHERE id = ?", (lot_id,)).fetchone()
+        if lot is None:
+            return "<div class='card'>Lot not found</div>"
+        item = q.conn.execute("SELECT * FROM item WHERE id = ?", (lot["item_id"],)).fetchone()
+        places = q.lot_balance(lot_id)
+        warn = ""
+        if lot["expiry_date"] < local_today():
+            warn = (f"<div class='alert'>This lot expired on {esc(lot['expiry_date'])}. "
+                    "The issue will post and be recorded in alerts.</div>")
+        elif lot["policy_snapshot"]:
+            snap = json.loads(lot["policy_snapshot"])
+            min_days = snap.get("min_remaining_days") or 0
+            left = (date.fromisoformat(lot["expiry_date"]) - date.fromisoformat(local_today())).days
+            if min_days and left < min_days:
+                warn = (f"<div class='alert'>{left} days to expiry, policy minimum {min_days}. "
+                        "The issue will post with an alert.</div>")
+        options = "".join(f"<option value='{esc(k)}'>{esc(k)} ({v:g})</option>"
+                          for k, v in places.items())
+        return f"""<div class="card"><h2>Issue from lot</h2>
+<div class="muted">{esc(item['name'])} · expiry {esc(lot['expiry_date'])}</div>{warn}
+<form method="post" action="/api/issue">
+<label>From</label><select name="from">{options}</select>
+<label>To</label><select name="to">
+<option value="CUSTOMER">Customer</option><option value="SUPPLIER">Return to supplier</option>
+<option value="SCRAP-EXT">Scrap</option></select>
+<label>Reason</label><select name="reason">
+<option value="sale">Sale</option><option value="supplier_return">Supplier return</option>
+<option value="damage">Damaged</option><option value="expiry">Expired</option>
+<option value="sample">Sample</option></select>
+<label>Quantity</label><input type="number" name="qty" inputmode="decimal" step="any" required autofocus>
+<input type="hidden" name="lot" value="{esc(lot_id)}">
+<input type="hidden" name="item" value="{esc(item['code'])}">
+<input type="hidden" name="barcode" value="{esc(barcode)}">
+<button class="btn big warn" type="submit">Post issue</button></form></div>"""
+
+    def count_form(self, e, q, query) -> str:
+        barcode = (query.get("barcode") or [""])[0].strip()
+        lot_id = (query.get("lot") or [""])[0]
+        lot = q.conn.execute("SELECT * FROM lot WHERE id = ?", (lot_id,)).fetchone() if lot_id else None
+        view = q.product_view(barcode) if barcode else None
+        pool = ""
+        if view and view.get("found") and view["unallocated"] > 0:
+            pool = (f"<div class='alert' style='background:#0b2a3a;border-color:#0e7490;"
+                    f"color:#bae6fd'>Odoo total for this item is {view['total']:g} and unallocated. "
+                    "This count allocates it across the lots.</div>")
+        known = ""
+        if lot is not None:
+            places = q.lot_balance(lot_id)
+            known = (f"<div class='muted'>Registered lot: expiry {esc(lot['expiry_date'])} · "
+                     f"{esc(', '.join(f'{k}: {v:g}' for k, v in places.items()) or 'no stock')}</div>")
+        register = ""
+        if lot is None:
+            register = """<label>Production date</label><input type="date" name="production" required>
+<label>Expiry date</label><input type="date" name="expiry" required>
+<div class="muted">This barcode is not registered at this location. The count will register it
+and post the stock.</div>"""
+        return f"""<div class="card"><h2>Count</h2>
+<form method="post" action="/api/count">
+<label>Barcode</label><div class="search">
+<input name="barcode" value="{esc(barcode)}" autofocus autocomplete="off">
+<button class="btn scan" type="button" onclick="document.querySelector('[name=barcode]').focus()">▣</button>
+</div>
+<label>Location</label><select name="location">{self._zone_options(q, 'DC')}</select>
+{pool}{known}{register}
+<label>Counted quantity</label><input type="number" name="counted" inputmode="decimal" step="any" required>
+<input type="hidden" name="item" value="{esc(barcode)}">
+<input type="hidden" name="lot" value="{esc(lot_id)}">
+<button class="btn big" type="submit">Post count</button></form></div>"""
+
+    def correct_form(self, e, q, query) -> str:
+        lot_id = (query.get("lot") or [""])[0]
+        barcode = (query.get("barcode") or [""])[0]
+        lot = q.conn.execute("SELECT * FROM lot WHERE id = ?", (lot_id,)).fetchone()
+        if lot is None:
+            return "<div class='card'>Lot not found</div>"
+        places = q.lot_balance(lot_id)
+        return f"""<div class="card"><h2>Correct lot data</h2>
+<div class="muted">Expiry {esc(lot['expiry_date'])} · production {esc(lot['production_date'])}
+· {esc(', '.join(f'{k}: {v:g}' for k, v in places.items()) or 'no stock')}</div>
+<form method="post" action="/api/correct">
+<label>Correct production date</label><input type="date" name="production" value="{esc(lot['production_date'])}" required>
+<label>Correct expiry date</label><input type="date" name="expiry" value="{esc(lot['expiry_date'])}" required>
+<div class="muted">If the lot holds stock, it moves to the corrected lot by a transfer document
+and the old lot stays in the record at zero.</div>
+<input type="hidden" name="lot" value="{esc(lot_id)}">
+<input type="hidden" name="barcode" value="{esc(barcode)}">
+<button class="btn big" type="submit">Correct the lot</button></form></div>"""
+
+    def correct(self, e, form) -> str:
+        lot_id = form.get("lot", "")
+        lot = e.conn.execute("SELECT * FROM lot WHERE id = ?", (lot_id,)).fetchone()
+        if lot is None:
+            raise EngineError("no_lot", "lot not found")
+        production, expiry = form.get("production", ""), form.get("expiry", "")
+        if (production, expiry) == (lot["production_date"], lot["expiry_date"]):
+            raise EngineError("no_change", "dates are unchanged")
+        item = e.item(lot["item_id"])
+        new_lot = e.create_lot(item["id"], lot["barcode"], production, expiry,
+                               received_on=form.get("date") or local_today(),
+                               source_ref=f"correction of {lot_id}")
+        places = Queries(e.conn).lot_balance(lot_id)
+        if not places:
+            return "corrected lot created with no stock"
+        out = [{"item": item["code"], "lot_id": lot_id, "from": loc, "qty": qty, "to": "ADJ"}
+               for loc, qty in places.items()]
+        doc = e.transfer(form.get("author") or "team", form.get("date") or local_today(),
+                         out, reason="lot data correction")
+        back = [{"item": item["code"], "lot_id": new_lot, "from": "ADJ", "qty": qty, "to": loc}
+                for loc, qty in places.items()]
+        e.transfer(form.get("author") or "team", form.get("date") or local_today(),
+                   back, reason="lot data correction")
+        return doc["number"]
+
+    def alerts_page(self, e, q) -> str:
+        today = local_today()
+        counts = q.alert_counts()
+        labels = {"lot_expired": "Expired", "short_remaining_life": "Below minimum shelf life"}
+        rows = "".join(
+            f"<tr><td>{esc(a['number'])}</td><td>{esc(a['item_name'])}</td>"
+            f"<td>{esc(labels.get(a['code'], a['code']))} · {esc(a['message'])}</td></tr>"
+            for a in q.alerts(limit=15))
+        expired = q.expiring(today, within_days=0)
+        returns = q.must_return_this_week(today)
+        exp_rows = "".join(
+            f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['barcode'])}</td>"
+            f"<td>{esc(r['expiry_date'])}</td><td>{r['qty']:g}</td></tr>"
+            for r in expired[:15])
+        due_rows = "".join(
+            f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['return_due_date'])}</td>"
+            f"<td>{r['qty']:g}</td></tr>" for r in returns["due_this_week"][:15])
+        over_rows = "".join(
+            f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['return_due_date'])}</td>"
+            f"<td>{r['qty']:g}</td></tr>" for r in returns["overdue"][:15])
+        return f"""<div class="card"><h2>Summary</h2>
+<div class="muted">Issued after expiry: {counts['expired']} · Below minimum shelf life: {counts['short_life']}</div>
+<div class="muted">Expired with stock: {len(expired)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div></div>
+<div class="card"><h2>Documents posted with an alert</h2><table>
+<tr><th>Document</th><th>Item</th><th>Alert</th></tr>{rows or '<tr><td colspan=3>None</td></tr>'}</table></div>
+<div class="card"><h2>Expired with stock</h2><table>
+<tr><th>Item</th><th>Barcode</th><th>Exp.</th><th>Qty</th></tr>{exp_rows or '<tr><td colspan=4>None</td></tr>'}</table></div>
+<div class="card"><h2>Returns due this week</h2><table>
+<tr><th>Item</th><th>Return due</th><th>Qty</th></tr>{due_rows or '<tr><td colspan=3>None</td></tr>'}</table></div>
+<div class="card"><h2>Overdue returns</h2><table>
+<tr><th>Item</th><th>Return due</th><th>Qty</th></tr>{over_rows or '<tr><td colspan=3>None</td></tr>'}</table></div>"""
+
+
+
+def bootstrap(db_path, seed_path):
+    """Build the demo database from the seed on first boot."""
+    if not os.path.exists(seed_path):
+        return
+    with gzip.open(seed_path, "rt", encoding="utf-8") as fh:
+        seed = json.load(fh)
+    conn = connect(db_path)
+    e = Engine(conn)
+    ids = {}
+    policies = {}
+    for item in seed["items"]:
+        key = (item.get("shelf_life"), item.get("window") or 0)
+        pid = policies.get(key)
+        if pid is None:
+            pid = e.add_policy("seed " + str(key[0]), shelf_life_days=key[0],
+                               return_window_days=key[1], return_basis="expiry")
+            policies[key] = pid
+        ids[item["barcode"]] = e.add_item(item["barcode"], item["name"],
+                                          category=item.get("category"), policy_id=pid,
+                                          barcodes=[item["barcode"]])
+    seen = set()
+    for lot in seed["lots"]:
+        key = (lot["barcode"], lot["production"], lot["expiry"])
+        e.create_lot(ids[lot["barcode"]], lot["barcode"], lot["production"], lot["expiry"],
+                     received_on="2026-12-24", allow_duplicate=key in seen,
+                     source_ref="register seed")
+        seen.add(key)
+    read_at = seed.get("read_at", "")
+    for code, qty in seed["totals"].items():
+        conn.execute("INSERT OR REPLACE INTO item_stock (item_id, qty, source, read_at) "
+                     "VALUES (?,?,?,?)", (ids[code], qty, "odoo:seed", read_at))
+    conn.commit()
+    conn.close()
+
+
+def ensure_locations(conn):
+    """The three outside-the-warehouse locations every issue needs."""
+    e = Engine(conn)
+    for kind in ("supplier", "customer", "scrap"):
+        e.external_location_id(kind)
+    e.adjustment_location_id()
+
+
+def main(argv):
+    global DB_PATH
+    if len(argv) > 1:
+        DB_PATH = argv[1]
+    port = int(os.environ.get("PORT") or (argv[2] if len(argv) > 2 else 8000))
+    if not os.path.exists(DB_PATH):
+        prebuilt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed.db")
+        if os.path.exists(prebuilt):
+            shutil.copyfile(prebuilt, DB_PATH)
+        else:
+            bootstrap(DB_PATH, SEED)
+    conn = connect(DB_PATH)
+    ensure_locations(conn)
+    conn.close()
+    server = ThreadingHTTPServer((os.environ.get("HOST", "0.0.0.0"), port), Handler)
+    print(f"serving {DB_PATH} on http://127.0.0.1:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
