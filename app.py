@@ -1542,10 +1542,13 @@ input,select{width:100%;font-size:17px;padding:14px;border-radius:12px;border:1p
 .lot{display:block;border:1px solid #22314f;border-radius:12px;padding:12px;margin:10px 0;background:#101a2e}
 .lot .top{display:flex;justify-content:space-between;align-items:baseline}
 .qty{font-size:22px;font-weight:700}
+.arow{display:flex;flex-direction:column;gap:2px;padding:10px 0;border-bottom:1px solid #1f2d49}
+.arow .name{font-size:15px}
+.arow .meta{color:#8ea4c8;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .alert{background:#3b1d1d;border:1px solid #7f1d1d;color:#fecaca;border-radius:12px;padding:12px;margin:12px 0;font-size:14px}
 .ok{background:#0f2f22;border:1px solid #14532d;color:#bbf7d0;border-radius:12px;padding:12px;margin:12px 0;font-size:14px}
-table{width:100%;border-collapse:collapse;font-size:14px}
-td,th{padding:9px 4px;border-bottom:1px solid #1f2d49;text-align:right}
+table{width:100%;border-collapse:collapse;font-size:14px;table-layout:auto}
+td,th{padding:9px 4px;border-bottom:1px solid #1f2d49;text-align:right;white-space:nowrap}
 th{color:#8ea4c8;font-weight:600;font-size:12px}
 nav{position:fixed;bottom:0;left:0;right:0;background:#111c33;border-top:1px solid #22314f;display:flex}
 nav a{flex:1;text-align:center;padding:12px 4px;font-size:12px;color:#9fb3d6}
@@ -1969,28 +1972,28 @@ and the old lot stays in the record at zero.</div>
             for a in q.alerts(limit=15))
         expired = q.expiring(today, within_days=0)
         returns = q.must_return_this_week(today)
+        def row(name, meta):
+            return (f'<div class="arow"><span class="name">{esc(name)}</span>'
+                    f'<span class="meta">{esc(meta)}</span></div>')
+
         exp_rows = "".join(
-            f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['barcode'])}</td>"
-            f"<td>{esc(r['expiry_date'])}</td><td>{qty_txt(r['qty'])}</td></tr>"
-            for r in expired[:15])
+            row(r["item_name"], f"{r['barcode']} · exp {r['expiry_date']} · {qty_txt(r['qty'])}")
+            for r in expired[:20])
         due_rows = "".join(
-            f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['return_due_date'])}</td>"
-            f"<td>{qty_txt(r['qty'])}</td></tr>" for r in returns["due_this_week"][:15])
+            row(r["item_name"], f"{r['barcode']} · return by {r['return_due_date']} · {qty_txt(r['qty'])}")
+            for r in returns["due_this_week"][:20])
         over_rows = "".join(
-            f"<tr><td>{esc(r['item_name'])}</td><td>{esc(r['return_due_date'])}</td>"
-            f"<td>{qty_txt(r['qty'])}</td></tr>" for r in returns["overdue"][:15])
+            row(r["item_name"], f"{r['barcode']} · was due {r['return_due_date']} · {qty_txt(r['qty'])}")
+            for r in returns["overdue"][:20])
         return f"""<div class="card"><h2>Summary</h2>
 <div class="muted">Issued after expiry: {counts['expired']} · Below minimum shelf life: {counts['short_life']}</div>
 <div class="muted">Expired: {len(expired)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div>
 <div class="muted">Lots with a counted quantity: {sum(1 for r in expired if r['qty'] is not None)} expired · {returns['counted_due']} due this week · {returns['counted_overdue']} overdue. The rest are listed by their register dates and are unallocated.</div></div>
 <div class="card"><h2>Documents posted with an alert</h2><table>
 <tr><th>Document</th><th>Item</th><th>Alert</th></tr>{rows or '<tr><td colspan=3>None</td></tr>'}</table></div>
-<div class="card"><h2>Expired lots</h2><table>
-<tr><th>Item</th><th>Barcode</th><th>Exp.</th><th>Qty</th></tr>{exp_rows or '<tr><td colspan=4>None</td></tr>'}</table></div>
-<div class="card"><h2>Returns due this week</h2><table>
-<tr><th>Item</th><th>Return due</th><th>Qty</th></tr>{due_rows or '<tr><td colspan=3>None</td></tr>'}</table></div>
-<div class="card"><h2>Overdue returns</h2><table>
-<tr><th>Item</th><th>Return due</th><th>Qty</th></tr>{over_rows or '<tr><td colspan=3>None</td></tr>'}</table></div>"""
+<div class="card"><h2>Expired lots</h2>{exp_rows or '<div class="muted">None</div>'}</div>
+<div class="card"><h2>Returns due this week</h2>{due_rows or '<div class="muted">None</div>'}</div>
+<div class="card"><h2>Overdue returns</h2>{over_rows or '<div class="muted">None</div>'}</div>"""
 
 
 
