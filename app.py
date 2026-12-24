@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS lot (
 );
 CREATE INDEX IF NOT EXISTS lot_identity_idx ON lot(identity_key);
 CREATE INDEX IF NOT EXISTS lot_expiry_idx   ON lot(expiry_date);
+CREATE INDEX IF NOT EXISTS lot_list_idx     ON lot(barcode, expiry_date, id);
 CREATE INDEX IF NOT EXISTS lot_return_idx   ON lot(return_due_date);
 
 -- ---------------------------------------------------------------- documents
@@ -1548,6 +1549,7 @@ document that key already produced, marked replayed, instead of posting twice.
 Errors are {"error": code, "message": text} with a 4xx status.
 """
 
+import base64
 import hmac
 import json
 import os
@@ -1663,6 +1665,8 @@ class Api:
                 return 200, self._item(query)
             if path == "/api/v1/alerts":
                 return 200, self._alerts(query)
+            if path == "/api/v1/lots":
+                return 200, self._lots(query)
             if path == "/api/v1/documents":
                 return 200, self._documents(query)
             if path.startswith("/api/v1/lot/"):
@@ -1782,6 +1786,109 @@ class Api:
                 payload[name] = rows[:limit] if limit else rows
                 payload[name + "_count"] = len(rows)
             return payload
+        finally:
+            conn.close()
+
+    def _lots(self, query: dict) -> dict:
+        """One page of the register: stable order, cursor, changed-since.
+
+        Ordered by barcode, expiry, id. The cursor is opaque: the caller sends
+        back what the previous page returned and gets the next page, without
+        counting rows or holding the whole register in memory.
+        """
+        limit = min(int((query.get("limit") or ["200"])[0]), 500)
+        barcode = (query.get("barcode") or [None])[0]
+        category = (query.get("category") or [None])[0]
+        expiry_from = (query.get("expiry_from") or [None])[0]
+        expiry_to = (query.get("expiry_to") or [None])[0]
+        changed_since = (query.get("changed_since") or [None])[0]
+        cursor = (query.get("cursor") or [None])[0]
+
+        where, args = [], []          # filters, reused for the total
+        page_where, page_args = [], []  # filters plus the cursor
+        if barcode:
+            where.append("l.barcode = ?")
+            args.append(barcode)
+        if category:
+            where.append("i.category = ?")
+            args.append(category)
+        if expiry_from:
+            where.append("l.expiry_date >= ?")
+            args.append(expiry_from)
+        if expiry_to:
+            where.append("l.expiry_date <= ?")
+            args.append(expiry_to)
+        if changed_since:
+            # inclusive: a change in the same second as the caller's stamp still
+            # comes back, so nothing is missed at the boundary. De-duplicate by
+            # lot_id when applying a page.
+            where.append("COALESCE(mv.last_move, l.created_at) >= ?")
+            args.append(changed_since)
+        if cursor:
+            try:
+                key = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+                last = (key["barcode"], key["expiry_date"], key["id"])
+            except Exception:
+                raise ApiError(400, "bad_cursor", "the cursor is not one this API issued")
+            page_where.append("(l.barcode, l.expiry_date, l.id) > (?, ?, ?)")
+            page_args.extend(last)
+
+        sql = (
+            "SELECT l.id AS lot_id, l.barcode, l.production_date, l.expiry_date, "
+            "l.return_due_date, l.identity_key, l.duplicate_of, l.created_at, "
+            "i.code AS item, i.name AS item_name, i.category, "
+            "COALESCE(mv.move_count, 0) AS move_count, "
+            "COALESCE(mv.last_move, l.created_at) AS updated_at, "
+            "t.qty AS qty "
+            "FROM lot l JOIN item i ON i.id = l.item_id "
+            "LEFT JOIN v_lot_total t ON t.lot_id = l.id "
+            "LEFT JOIN (SELECT lot_id, COUNT(*) AS move_count, MAX(moved_at) AS last_move "
+            "           FROM stock_move GROUP BY lot_id) mv ON mv.lot_id = l.id ")
+        everything = where + page_where
+        if everything:
+            sql += "WHERE " + " AND ".join(everything) + " "
+        sql += "ORDER BY l.barcode, l.expiry_date, l.id LIMIT ?"
+        rows = None
+        conn = connect(self.db_path)
+        try:
+            rows = conn.execute(sql, args + page_args + [limit + 1]).fetchall()
+            today = self.today()
+            page = rows[:limit]
+            lots = []
+            for r in page:
+                row = dict(r)
+                row["duplicate"] = row.pop("duplicate_of") is not None
+                row["identity_hash"] = row.pop("identity_key", None)
+                row["identity_key"] = (f"{row['barcode']}|{row['production_date']}|"
+                                       f"{row['expiry_date']}")
+                row["qty"] = None if not row["move_count"] else row["qty"]
+                row["days_to_expiry"] = (parse_date(row["expiry_date"])
+                                         - parse_date(today)).days
+                row["days_to_return"] = ((parse_date(row["return_due_date"])
+                                          - parse_date(today)).days
+                                         if row["return_due_date"] else None)
+                lots.append(row)
+            has_more = len(rows) > limit
+            next_cursor = None
+            if has_more and page:
+                last = page[-1]
+                key = {"barcode": last["barcode"], "expiry_date": last["expiry_date"],
+                       "id": last["lot_id"]}
+                next_cursor = base64.urlsafe_b64encode(
+                    json.dumps(key).encode()).decode()
+            count_sql = ("SELECT COUNT(*) n FROM lot l JOIN item i ON i.id = l.item_id "
+                         "LEFT JOIN (SELECT lot_id, MAX(moved_at) AS last_move "
+                         "           FROM stock_move GROUP BY lot_id) mv "
+                         "ON mv.lot_id = l.id")
+            if where:
+                count_sql += " WHERE " + " AND ".join(where)
+            total = conn.execute(count_sql, args).fetchone()["n"]
+            return {"as_of": today, "count": len(lots), "total": total,
+                    "has_more": has_more, "next_cursor": next_cursor,
+                    "filters": {"barcode": barcode, "category": category,
+                                "expiry_from": expiry_from, "expiry_to": expiry_to,
+                                "changed_since": changed_since},
+                    "lots": lots}
         finally:
             conn.close()
 
