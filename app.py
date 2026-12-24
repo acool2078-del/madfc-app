@@ -862,7 +862,11 @@ class Engine:
         for line in lines:
             src = self._loc(line["from_location_id"])
             dst = self._loc(line["to_location_id"])
-            if not src["is_internal"] or not dst["is_internal"]:
+            # A lot-to-lot correction may hand the old units to a non-internal
+            # correction location, which is what keeps the old lot at zero while
+            # the corrected lot receives the same quantity.
+            relabel = (line["note"] or "").startswith("to_lot:")
+            if not src["is_internal"] or not (dst["is_internal"] or relabel):
                 raise EngineError("bad_location", "transfers stay inside the warehouse",
                                   {"from": src["code"], "to": dst["code"]})
             if src["id"] == dst["id"]:
@@ -888,6 +892,20 @@ class Engine:
             moves.append({"item_id": line["item_id"], "lot_id": lot_id,
                           "from_location_id": src["id"], "to_location_id": dst["id"],
                           "qty": qty, "line_id": line["id"]})
+            # A lot-to-lot correction: the units leave the old lot for the
+            # correction location and come back on the corrected lot, in the
+            # same document and the same quantity. Nothing is created or lost.
+            note = (line["note"] or "")
+            if note.startswith("to_lot:"):
+                target = note[len("to_lot:"):].strip()
+                new_lot = self.conn.execute("SELECT id FROM lot WHERE id = ?",
+                                            (target,)).fetchone()
+                if new_lot is None:
+                    raise EngineError("no_lot", "the corrected lot does not exist",
+                                      {"lot_id": target})
+                moves.append({"item_id": line["item_id"], "lot_id": target,
+                              "from_location_id": dst["id"], "to_location_id": src["id"],
+                              "qty": qty, "line_id": line["id"]})
         return moves
 
     def _plan_issue(self, doc, lines):
@@ -937,17 +955,29 @@ class Engine:
                                      (line["item_id"],)).fetchone()
             if pool is None or pool["qty"] <= 0:
                 continue
-            added = sum(m["qty"] for m in moves
-                        if m.get("line_id") == line["id"] and m.get("to_location_id"))
+            # A count line may name its lot by barcode and dates, in which case
+            # the lot is created while posting and only the moves carry its id.
+            by_lot: dict[str, float] = {}
+            for m in moves:
+                if m.get("line_id") != line["id"] or not m.get("to_location_id"):
+                    continue
+                by_lot[m["lot_id"]] = by_lot.get(m["lot_id"], 0.0) + m["qty"]
+            added = sum(by_lot.values())
             if added <= 0:
                 continue
             take = min(added, pool["qty"])
             self.conn.execute("UPDATE item_stock SET qty = qty - ? WHERE item_id = ?",
                               (take, line["item_id"]))
-            self.conn.execute(
-                "INSERT INTO allocation (id,document_id,item_id,lot_id,qty,created_at) "
-                "VALUES (?,?,?,?,?,?)",
-                (new_id("alc_"), doc["id"], line["item_id"], line["lot_id"], take, now_utc()))
+            left = take
+            for lot_id, qty in by_lot.items():
+                portion = min(qty, left)
+                if portion <= 0:
+                    continue
+                self.conn.execute(
+                    "INSERT INTO allocation (id,document_id,item_id,lot_id,qty,created_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (new_id("alc_"), doc["id"], line["item_id"], lot_id, portion, now_utc()))
+                left -= portion
 
     def unallocated(self, item_id) -> float:
         row = self.conn.execute("SELECT qty FROM item_stock WHERE item_id = ?",
@@ -1274,9 +1304,14 @@ class Queries:
         """
         barcode = (barcode or "").strip()
         item = self.conn.execute("SELECT * FROM item WHERE code = ?", (barcode,)).fetchone()
-        lots = self.conn.execute(
-            "SELECT * FROM lot WHERE barcode = ? ORDER BY expiry_date, production_date",
-            (barcode,)).fetchall()
+        if item is not None:
+            lots = self.conn.execute(
+                "SELECT * FROM lot WHERE item_id = ? ORDER BY expiry_date, production_date",
+                (item["id"],)).fetchall()
+        else:
+            lots = self.conn.execute(
+                "SELECT * FROM lot WHERE barcode = ? ORDER BY expiry_date, production_date",
+                (barcode,)).fetchall()
         if item is None and not lots:
             return {"found": False, "barcode": barcode}
         item_id = item["id"] if item else (lots[0]["item_id"] if lots else None)
@@ -1491,6 +1526,436 @@ class Queries:
         }
 
 
+"""The engine's HTTP contract for the MADFC site.
+
+JSON in, JSON out, the token in a header, no cookies and no HTML. The site
+calls these server-side from its Render service, so nothing here redirects and
+nothing here calls back into the site.
+
+    GET  /api/v1/health
+    GET  /api/v1/scan?barcode=
+    GET  /api/v1/item?barcode=            (or ?q= for a name search)
+    GET  /api/v1/alerts?within_days=7
+    GET  /api/v1/documents?limit=20&type=issue
+    GET  /api/v1/lot/<lot_id>
+    POST /api/v1/receive
+    POST /api/v1/issue
+    POST /api/v1/count
+    POST /api/v1/correct
+
+Every write takes an Idempotency-Key header. Replaying a key returns the
+document that key already produced, marked replayed, instead of posting twice.
+Errors are {"error": code, "message": text} with a 4xx status.
+"""
+
+import hmac
+import json
+import os
+import urllib.parse
+
+
+MAX_BODY = 1 << 20
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str, detail=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.detail = detail
+
+
+def _num(value, field, *, required=True, default=None):
+    if value is None or value == "":
+        if required:
+            raise ApiError(400, "missing_field", f"{field} is required")
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ApiError(400, "bad_value", f"{field} must be a number")
+
+
+def _text(body, field, *, required=True, default=None):
+    value = body.get(field)
+    if value is None or str(value).strip() == "":
+        if required:
+            raise ApiError(400, "missing_field", f"{field} is required")
+        return default
+    return str(value).strip()
+
+
+def _item_code(conn, value: str) -> str:
+    """Accept either the item code or one of its barcodes."""
+    value = (value or "").strip()
+    row = conn.execute("SELECT i.code FROM item i WHERE i.code = ?", (value,)).fetchone()
+    if row:
+        return row["code"]
+    row = conn.execute(
+        "SELECT i.code FROM item_barcode b JOIN item i ON i.id = b.item_id "
+        "WHERE b.barcode = ?", (value,)).fetchone()
+    return row["code"] if row else value
+
+
+class Api:
+    """Read and write endpoints over one database file."""
+
+    def __init__(self, db_path: str, token: str | None = None, today=local_today):
+        self.db_path = db_path
+        self.token = token if token is not None else os.environ.get("MADFC_API_TOKEN", "")
+        self.today = today
+
+    # ------------------------------------------------------------------ entry
+    def handle(self, method: str, path: str, query: dict, headers: dict,
+               raw_body: bytes = b"") -> tuple[int, dict]:
+        try:
+            self._authorize(headers)
+            return self._route(method, path, query, headers, raw_body)
+        except ApiError as exc:
+            payload = {"error": exc.code, "message": exc.message}
+            if exc.detail is not None:
+                payload["detail"] = exc.detail
+            return exc.status, payload
+        except EngineError as exc:
+            payload = {"error": exc.code, "message": exc.message}
+            if getattr(exc, "detail", None) is not None:
+                payload["detail"] = exc.detail
+            return 400, payload
+        except ValueError as exc:
+            return 400, {"error": "bad_value", "message": str(exc)}
+
+    def _authorize(self, headers: dict) -> None:
+        if not self.token:
+            raise ApiError(503, "api_not_configured",
+                           "the engine has no API token set (MADFC_API_TOKEN)")
+        given = headers.get("x-madfc-token", "")
+        auth = headers.get("authorization", "")
+        if not given and auth.lower().startswith("bearer "):
+            given = auth[7:].strip()
+        if not given or not hmac.compare_digest(given, self.token):
+            raise ApiError(401, "unauthorized", "a valid API token is required")
+
+    def _route(self, method: str, path: str, query: dict, headers: dict,
+               raw_body: bytes) -> tuple[int, dict]:
+        path = path.rstrip("/") or "/"
+        if method == "GET":
+            if path == "/api/v1/health":
+                return 200, self._health()
+            if path == "/api/v1/scan":
+                return 200, self._scan(query)
+            if path == "/api/v1/item":
+                return 200, self._item(query)
+            if path == "/api/v1/alerts":
+                return 200, self._alerts(query)
+            if path == "/api/v1/documents":
+                return 200, self._documents(query)
+            if path.startswith("/api/v1/lot/"):
+                return 200, self._lot(path.rsplit("/", 1)[-1])
+            raise ApiError(404, "not_found", f"no such endpoint: GET {path}")
+        if method == "POST":
+            body = self._body(raw_body)
+            key = headers.get("idempotency-key") or body.get("idempotency_key")
+            if path == "/api/v1/receive":
+                return self._receive(body, key)
+            if path == "/api/v1/issue":
+                return self._issue(body, key)
+            if path == "/api/v1/count":
+                return self._count(body, key)
+            if path == "/api/v1/correct":
+                return self._correct(body, key)
+            raise ApiError(404, "not_found", f"no such endpoint: POST {path}")
+        raise ApiError(405, "method_not_allowed", f"{method} is not allowed here")
+
+    def _body(self, raw: bytes) -> dict:
+        if not raw:
+            raise ApiError(400, "empty_body", "a JSON body is required")
+        if len(raw) > MAX_BODY:
+            raise ApiError(413, "body_too_large", "the JSON body is too large")
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(400, "bad_json", f"the body is not valid JSON: {exc}")
+        if not isinstance(body, dict):
+            raise ApiError(400, "bad_json", "the body must be a JSON object")
+        return body
+
+    # ------------------------------------------------------------------- read
+    def _health(self) -> dict:
+        conn = connect(self.db_path)
+        try:
+            counts = {}
+            for table in ("item", "lot", "document", "stock_move"):
+                counts[table] = conn.execute(f"SELECT COUNT(*) n FROM {table}").fetchone()["n"]
+            return {"ok": True, "as_of": self.today(), "counts": counts,
+                    "engine": "madfc-engine"}
+        finally:
+            conn.close()
+
+    def _scan(self, query: dict) -> dict:
+        barcode = (query.get("barcode") or [""])[0].strip()
+        if not barcode:
+            raise ApiError(400, "missing_field", "barcode is required")
+        conn = connect(self.db_path)
+        try:
+            return Queries(conn).scan(barcode, as_of=self.today())
+        finally:
+            conn.close()
+
+    def _item(self, query: dict) -> dict:
+        text = (query.get("q") or [""])[0].strip()
+        barcode = (query.get("barcode") or [""])[0].strip()
+        conn = connect(self.db_path)
+        try:
+            q = Queries(conn)
+            if barcode:
+                view = q.product_view(_item_code(conn, barcode))
+                if not view.get("found"):
+                    raise ApiError(404, "no_item", f"nothing for barcode {barcode}")
+                view["as_of"] = self.today()
+                return view
+            if not text:
+                raise ApiError(400, "missing_field", "pass barcode or q")
+            like = f"%{text}%"
+            rows = conn.execute(
+                "SELECT code, name, category FROM item WHERE code = ? OR name LIKE ? "
+                "ORDER BY name LIMIT 25", (text, like)).fetchall()
+            return {"query": text, "items": [dict(r) for r in rows]}
+        finally:
+            conn.close()
+
+    def _alerts(self, query: dict) -> dict:
+        within = int((query.get("within_days") or ["7"])[0])
+        conn = connect(self.db_path)
+        try:
+            q = Queries(conn)
+            today = self.today()
+            expired = q.expiring(today, within_days=0)
+            expiring = q.expiring(today, within_days=within)
+            returns = q.must_return_this_week(today)
+            return {
+                "as_of": today,
+                "within_days": within,
+                "counts": {
+                    "expired": len(expired),
+                    "expiring": len(expiring),
+                    "returns_due": len(returns["due_this_week"]),
+                    "returns_overdue": len(returns["overdue"]),
+                    "posted_with_alert": q.alert_counts(),
+                },
+                "expired": expired,
+                "expiring": expiring,
+                "returns_due": returns["due_this_week"],
+                "returns_overdue": returns["overdue"],
+                "note": "quantities are null until a lot is counted; dates always come "
+                        "from the register",
+            }
+        finally:
+            conn.close()
+
+    def _documents(self, query: dict) -> dict:
+        limit = min(int((query.get("limit") or ["20"])[0]), 200)
+        doc_type = (query.get("type") or [None])[0]
+        conn = connect(self.db_path)
+        try:
+            docs = Queries(conn).documents(doc_type=doc_type, limit=limit)
+            for d in docs:
+                d.pop("id", None)
+            return {"count": len(docs), "documents": docs}
+        finally:
+            conn.close()
+
+    def _lot(self, lot_id: str) -> dict:
+        conn = connect(self.db_path)
+        try:
+            q = Queries(conn)
+            lot = conn.execute(
+                "SELECT l.*, i.code AS item, i.name AS item_name FROM lot l "
+                "JOIN item i ON i.id = l.item_id WHERE l.id = ?", (lot_id,)).fetchone()
+            if lot is None:
+                raise ApiError(404, "no_lot", f"unknown lot {lot_id}")
+            out = dict(lot)
+            out["balances"] = q.lot_balance(lot_id)
+            out["movements"] = q.lot_movements(lot_id)
+            return out
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ write
+    def _receive(self, body: dict, key) -> tuple[int, dict]:
+        barcode = _text(body, "barcode")
+        conn = connect(self.db_path)
+        try:
+            item_code = _item_code(conn, _text(body, "item", required=False, default=barcode))
+        finally:
+            conn.close()
+        line = {
+            "item": item_code,
+            "barcode": barcode,
+            "production_date": _text(body, "production_date", required=False,
+                                     default=_text(body, "production", required=False)),
+            "expiry_date": _text(body, "expiry_date", required=False,
+                                 default=_text(body, "expiry", required=False)),
+            "qty": _num(body.get("qty"), "qty"),
+            "to": _text(body, "location", required=False, default="DC"),
+        }
+        return self._post("receive", body, key, [line],
+                          reason=_text(body, "reason", required=False, default="receipt"))
+
+    def _issue(self, body: dict, key) -> tuple[int, dict]:
+        line = {
+            "item": _text(body, "item", required=False,
+                          default=_text(body, "barcode", required=False, default=None)),
+            "lot_id": _text(body, "lot_id", required=False, default=None),
+            "from": _text(body, "from", required=False, default="DC"),
+            "to": _text(body, "to", required=False, default="CUSTOMER"),
+            "qty": _num(body.get("qty"), "qty"),
+        }
+        if not line["item"]:
+            raise ApiError(400, "missing_field", "item or barcode is required")
+        conn = connect(self.db_path)
+        try:
+            line["item"] = _item_code(conn, line["item"])
+        finally:
+            conn.close()
+        return self._post("issue", body, key, [line],
+                          reason=_text(body, "reason", required=False, default="sale"))
+
+    def _count(self, body: dict, key) -> tuple[int, dict]:
+        raw_lines = body.get("lines")
+        if not isinstance(raw_lines, list) or not raw_lines:
+            raise ApiError(400, "missing_field", "lines must be a non-empty list")
+        location = _text(body, "location", required=False, default="DC")
+        lines = []
+        for i, raw in enumerate(raw_lines):
+            if not isinstance(raw, dict):
+                raise ApiError(400, "bad_value", f"line {i} must be an object")
+            line = {"item": _text(raw, "item", required=False,
+                                  default=_text(raw, "barcode", required=False, default=None)),
+                    "location": _text(raw, "location", required=False, default=location),
+                    "counted_qty": _num(raw.get("counted_qty"), f"lines[{i}].counted_qty")}
+            lot_id = _text(raw, "lot_id", required=False, default=None)
+            if lot_id:
+                line["lot_id"] = lot_id
+            else:
+                line["barcode"] = _text(raw, "barcode")
+                line["production_date"] = _text(raw, "production_date", required=False,
+                                                default=_text(raw, "production", required=False))
+                line["expiry_date"] = _text(raw, "expiry_date", required=False,
+                                            default=_text(raw, "expiry", required=False))
+            if not line["item"]:
+                raise ApiError(400, "missing_field", f"lines[{i}] needs item or barcode")
+            conn = connect(self.db_path)
+            try:
+                line["item"] = _item_code(conn, line["item"])
+            finally:
+                conn.close()
+            lines.append(line)
+        return self._post("count", body, key, lines,
+                          reason=_text(body, "reason", required=False, default="count"))
+
+    def _correct(self, body: dict, key) -> tuple[int, dict]:
+        lot_id = _text(body, "lot_id")
+        production = _text(body, "production_date", required=False,
+                           default=_text(body, "production", required=False))
+        expiry = _text(body, "expiry_date", required=False, default=_text(body, "expiry", required=False))
+        author = _text(body, "author", required=False, default="team")
+        day = _text(body, "date", required=False, default=self.today())
+        conn = connect(self.db_path)
+        try:
+            e, q = Engine(conn), Queries(conn)
+            lot = conn.execute("SELECT * FROM lot WHERE id = ?", (lot_id,)).fetchone()
+            if lot is None:
+                raise ApiError(404, "no_lot", f"unknown lot {lot_id}")
+            if (production, expiry) == (lot["production_date"], lot["expiry_date"]):
+                raise ApiError(400, "no_change", "the dates are unchanged")
+            if key:
+                hit = conn.execute("SELECT id FROM document WHERE idempotency_key = ?",
+                                   (key,)).fetchone()
+                if hit:
+                    return 200, self._document_payload(conn, hit["id"], replayed=True)
+            places = q.lot_balance(lot_id)
+            item = e.item(lot["item_id"])
+            try:
+                new_lot = e.create_lot(item["id"], lot["barcode"], production, expiry,
+                                       received_on=day, source_ref=f"correction of {lot_id}")
+            except EngineError as exc:
+                if exc.code in ("duplicate_lot", "duplicate_identity"):
+                    raise ApiError(409, "lot_already_exists",
+                                   "a lot with those corrected dates already exists; "
+                                   "joining two lot records is a separate decision",
+                                   {"lot_id": lot_id, "detail": exc.detail})
+                raise
+            payload = {"lot": {"id": new_lot, "barcode": lot["barcode"],
+                               "production_date": production, "expiry_date": expiry,
+                               "corrected_from": lot_id},
+                       "document": None,
+                       "note": "the lot held no stock, so the correction is a new lot "
+                               "record with the right dates; the old one stays at zero"}
+            if places:
+                e.adjustment_location_id()
+                lines = [{"item": item["code"], "lot_id": lot_id, "from": loc,
+                          "to": "ADJ", "qty": qty, "note": f"to_lot:{new_lot}"}
+                         for loc, qty in places.items()]
+                doc = e.transfer(author, day, lines, reason="lot data correction",
+                                 idempotency_key=key)
+                payload["document"] = {k: doc[k] for k in doc.keys() if k != "id"}
+                payload["document"]["id"] = doc["id"]
+                payload["note"] = ("one transfer document moved the units from the old lot "
+                                   "to the corrected lot, quantity unchanged")
+                payload["alerts"] = self._alerts_of(conn, doc["id"])
+                payload["document"].pop("id", None)
+            return 201, payload
+        finally:
+            conn.close()
+
+    def _post(self, doc_type: str, body: dict, key, lines: list,
+              *, reason: str) -> tuple[int, dict]:
+        author = _text(body, "author", required=False, default="team")
+        day = _text(body, "date", required=False, default=self.today())
+        conn = connect(self.db_path)
+        try:
+            e = Engine(conn)
+            if key:
+                hit = conn.execute("SELECT id FROM document WHERE idempotency_key = ?",
+                                   (key,)).fetchone()
+                if hit:
+                    return 200, self._document_payload(conn, hit["id"], replayed=True)
+            if doc_type == "receive":
+                doc = e.receive(author, day, lines, reason=reason, idempotency_key=key,
+                                source_ref="site")
+            elif doc_type == "issue":
+                doc = e.issue(author, day, lines, reason=reason, idempotency_key=key,
+                              source_ref="site")
+            elif doc_type == "count":
+                doc = e.count(author, day, lines, reason=reason, idempotency_key=key)
+            else:
+                raise ApiError(400, "bad_type", f"unknown document type {doc_type}")
+            return 201, self._document_payload(conn, dict(doc)["id"], replayed=False)
+        finally:
+            conn.close()
+
+    def _alerts_of(self, conn, document_id: str) -> list[dict]:
+        rows = conn.execute(
+            "SELECT a.code, a.message, l.barcode, l.expiry_date FROM document_alert a "
+            "LEFT JOIN lot l ON l.id = a.lot_id WHERE a.document_id = ?", (document_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _document_payload(self, conn, document_id: str, *, replayed: bool) -> dict:
+        doc = conn.execute("SELECT * FROM document WHERE id = ?", (document_id,)).fetchone()
+        if doc is None:
+            raise ApiError(404, "no_document", f"unknown document {document_id}")
+        lines = conn.execute(
+            "SELECT line_no, item_id, lot_id, lot_barcode AS barcode, "
+            "lot_production_date AS production_date, lot_expiry_date AS expiry_date, "
+            "qty, counted_qty, from_location_id, to_location_id FROM document_line "
+            "WHERE document_id = ? ORDER BY line_no", (document_id,)).fetchall()
+        out = {k: doc[k] for k in doc.keys() if k != "id"}
+        return {"document": out, "lines": [dict(r) for r in lines],
+                "alerts": self._alerts_of(conn, document_id), "replayed": replayed}
+
+
 """MADFC phone screens: a small server over the imported engine copy.
 
     python3 -m madfc.web [db-path] [port]
@@ -1597,6 +2062,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _api(self, method, path, query, raw):
+        """The site's contract: bearer token, JSON in, JSON out, no cookie gate."""
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        status, payload = Api(DB_PATH).handle(method, path, query, headers, raw)
+        self._json(payload, status)
+
     def _json(self, payload, status=200):
         self._send(json.dumps(payload, ensure_ascii=False), status,
                    "application/json; charset=utf-8")
@@ -1620,6 +2091,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if path.startswith("/api/v1/"):
+            self._api("GET", path, query, b"")
+            return
         if TOKEN and path.startswith("/d/"):
             if path.rstrip("/") == f"/d/{TOKEN}":
                 self.send_response(303)
@@ -1662,6 +2136,12 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
     def do_POST(self):
+        if urllib.parse.urlparse(self.path).path.startswith("/api/v1/"):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            self._api("POST", urllib.parse.urlparse(self.path).path,
+                      urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query), raw)
+            return
         if not self._allowed():
             self._json({"error": "not found"}, 404)
             return
@@ -2017,6 +2497,9 @@ def bootstrap(db_path, seed_path):
         ids[item["barcode"]] = e.add_item(item["barcode"], item["name"],
                                           category=item.get("category"), policy_id=pid,
                                           barcodes=[item["barcode"]])
+    for loc in seed.get("locations", []):
+        if not conn.execute("SELECT 1 FROM location WHERE code = ?", (loc["code"],)).fetchone():
+            e.add_location(loc["code"], loc["kind"], name=loc["name"])
     seen = set()
     for lot in seed["lots"]:
         key = (lot["barcode"], lot["production"], lot["expiry"])
