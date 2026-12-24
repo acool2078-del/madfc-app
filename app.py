@@ -1412,7 +1412,7 @@ class Queries:
         end = (day + timedelta(days=within_days)).isoformat()
         rows = self.conn.execute(
             "SELECT l.id AS lot_id, i.code AS item, i.name AS item_name, l.barcode, "
-            "l.expiry_date, l.return_due_date, t.qty, "
+            "l.production_date, l.expiry_date, l.return_due_date, t.qty, "
             "(julianday(l.expiry_date) - julianday(?)) AS days_left, "
             "(SELECT COUNT(*) FROM stock_move m WHERE m.lot_id = l.id) AS move_count "
             "FROM lot l JOIN item i ON i.id = l.item_id "
