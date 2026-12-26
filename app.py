@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS lot (
   supplier_id      TEXT REFERENCES supplier(id),
   duplicate_of     TEXT REFERENCES lot(id),
   source_ref       TEXT,                   -- register/Odoo reference, informational
+  -- What the register itself says about this lot, carried verbatim so the
+  -- register page can show it exactly as people are used to reading it.
+  register_location TEXT,                  -- DC, FC or Exp as the register writes it
+  vendor_text       TEXT,                  -- supplier name as the register writes it
+  policy_text       TEXT,                  -- "30 Days EXP", "45 Days to DC", ...
   created_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS lot_identity_idx ON lot(identity_key);
@@ -309,7 +314,23 @@ def connect(path: str = ":memory:") -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA_SQL)
+    _migrate(conn)
     return conn
+
+
+LOT_COLUMNS = {
+    "register_location": "TEXT",
+    "vendor_text": "TEXT",
+    "policy_text": "TEXT",
+}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a database was created."""
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(lot)")}
+    for name, kind in LOT_COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE lot ADD COLUMN {name} {kind}")
 
 
 def dumps(value) -> str:
@@ -519,7 +540,8 @@ class Engine:
 
     def create_lot(self, item_id, barcode, production_date, expiry_date=None, *,
                    policy_id=None, supplier_id=None, received_on=None,
-                   allow_duplicate=False, source_ref=None) -> str:
+                   allow_duplicate=False, source_ref=None, register_location=None,
+                   vendor_text=None, policy_text=None) -> str:
         """Create a lot record. Identity is barcode+production+expiry.
 
         allow_duplicate keeps a duplicate register row visible as its own lot
@@ -575,10 +597,12 @@ class Engine:
             self.conn.execute(
                 "INSERT INTO lot (id,item_id,barcode,production_date,expiry_date,identity_key,"
                 "return_due_date,policy_id,policy_snapshot,supplier_id,duplicate_of,source_ref,"
-                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "register_location,vendor_text,policy_text,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (lot_id, item["id"], barcode, prod.isoformat(), exp.isoformat(), key,
                  return_due, snapshot["policy_id"], dumps(snapshot), supplier_id,
-                 duplicate_of, source_ref, now_utc()),
+                 duplicate_of, source_ref, register_location, vendor_text, policy_text,
+                 now_utc()),
             )
         return lot_id
 
@@ -1206,8 +1230,38 @@ class Engine:
 
 """Read side: balances, scan, expiry and supplier-return worklists."""
 
+import json
 from datetime import timedelta
 
+
+
+def register_fields(lot, balances: dict | None = None, supplier_name=None) -> dict:
+    """What the register page shows beside a lot, exactly as people read it.
+
+    The register's own words win when the lot came from the register. A lot
+    created by a receipt or a count has no register text, so the engine falls
+    back to what it knows: the location holding the most units, the linked
+    supplier, and the policy in words.
+    """
+    balances = balances or {}
+    location = lot["register_location"] if "register_location" in lot.keys() else None
+    if not location and balances:
+        location = max(balances.items(), key=lambda kv: kv[1])[0]
+    supplier = (lot["vendor_text"] if "vendor_text" in lot.keys() else None) or supplier_name
+    text = lot["policy_text"] if "policy_text" in lot.keys() else None
+    if not text:
+        snap = {}
+        try:
+            snap = json.loads(lot["policy_snapshot"] or "{}")
+        except (ValueError, TypeError):
+            snap = {}
+        days = snap.get("return_window_days")
+        basis = snap.get("return_basis")
+        if days:
+            suffix = {"expiry": " EXP", "production": " from production",
+                      "received": " from receipt"}.get(basis, "")
+            text = f"{days} Days{suffix}"
+    return {"location": location, "supplier": supplier, "policy_text": text}
 
 
 class Queries:
@@ -1276,12 +1330,17 @@ class Queries:
         for lot in lots:
             qty = self.lot_total(lot["id"])
             days_left = (parse_date(lot["expiry_date"]) - today).days if today else None
+            places = self.lot_balance(lot["id"])
+            extra = register_fields(lot, places)
             out.append({
                 "lot_id": lot["id"],
                 "barcode": lot["barcode"],
                 "production_date": lot["production_date"],
                 "expiry_date": lot["expiry_date"],
                 "return_due_date": lot["return_due_date"],
+                "location": extra["location"],
+                "supplier": extra["supplier"],
+                "policy_text": extra["policy_text"],
                 "qty": qty,
                 "days_to_expiry": days_left,
                 "expired": (days_left is not None and days_left < 0),
@@ -1328,11 +1387,15 @@ class Queries:
         for lot in lots:
             qty = self.lot_total(lot["id"])
             allocated_total += qty
+            places = self.lot_balance(lot["id"])
+            extra = register_fields(lot, places)
             lot_rows.append({
                 "lot_id": lot["id"], "barcode": lot["barcode"],
                 "production_date": lot["production_date"],
                 "expiry_date": lot["expiry_date"],
                 "return_due_date": lot["return_due_date"],
+                "location": extra["location"], "supplier": extra["supplier"],
+                "policy_text": extra["policy_text"],
                 "qty": qty,
                 "allocated": allocated_by_lot.get(lot["id"], 0.0),
                 "duplicate": lot["duplicate_of"] is not None,
@@ -1836,11 +1899,13 @@ class Api:
         sql = (
             "SELECT l.id AS lot_id, l.barcode, l.production_date, l.expiry_date, "
             "l.return_due_date, l.identity_key, l.duplicate_of, l.created_at, "
+            "l.register_location, l.vendor_text, l.policy_text, s.name AS supplier_name, "
             "i.code AS item, i.name AS item_name, i.category, "
             "COALESCE(mv.move_count, 0) AS move_count, "
             "COALESCE(mv.last_move, l.created_at) AS updated_at, "
             "t.qty AS qty "
             "FROM lot l JOIN item i ON i.id = l.item_id "
+            "LEFT JOIN supplier s ON s.id = l.supplier_id "
             "LEFT JOIN v_lot_total t ON t.lot_id = l.id "
             "LEFT JOIN (SELECT lot_id, COUNT(*) AS move_count, MAX(moved_at) AS last_move "
             "           FROM stock_move GROUP BY lot_id) mv ON mv.lot_id = l.id ")
@@ -1859,6 +1924,11 @@ class Api:
                 row = dict(r)
                 row["duplicate"] = row.pop("duplicate_of") is not None
                 row["identity_hash"] = row.pop("identity_key", None)
+                # the register's own words first, the linked supplier second
+                linked = row.pop("supplier_name", None)
+                row["supplier"] = row.pop("vendor_text", None) or linked
+                row["location"] = row.pop("register_location", None)
+                row["policy_text"] = row.pop("policy_text", None)
                 row["identity_key"] = (f"{row['barcode']}|{row['production_date']}|"
                                        f"{row['expiry_date']}")
                 row["qty"] = None if not row["move_count"] else row["qty"]
@@ -2647,7 +2717,10 @@ def bootstrap(db_path, seed_path):
         key = (lot["barcode"], lot["production"], lot["expiry"])
         e.create_lot(ids[lot["barcode"]], lot["barcode"], lot["production"], lot["expiry"],
                      received_on="2026-12-24", allow_duplicate=key in seen,
-                     source_ref="register seed")
+                     source_ref="register seed",
+                     register_location=lot.get("location"),
+                     vendor_text=lot.get("vendor"),
+                     policy_text=lot.get("policy_text"))
         seen.add(key)
     read_at = seed.get("read_at", "")
     for code, qty in seed["totals"].items():
@@ -2672,7 +2745,7 @@ def main(argv):
     port = int(os.environ.get("PORT") or (argv[2] if len(argv) > 2 else 8000))
     if not os.path.exists(DB_PATH):
         here = os.path.dirname(os.path.abspath(__file__))
-        for name in ("seed-v2.json.gz", "seed.json.gz"):
+        for name in ("seed-v3.json.gz", "seed-v2.json.gz", "seed.json.gz"):
             candidate = os.path.join(here, name)
             if os.path.exists(candidate):
                 bootstrap(DB_PATH, candidate)
