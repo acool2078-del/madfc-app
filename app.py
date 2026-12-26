@@ -1622,6 +1622,28 @@ import urllib.parse
 MAX_BODY = 1 << 20
 
 
+def _tokens_from_env() -> dict:
+    """MADFC_API_TOKENS holds "name:token" pairs, comma separated.
+
+    One entry per caller, so a preview instance can be cut off by deleting its
+    entry and redeploying without touching anyone else's token.
+    """
+    out = {}
+    raw = os.environ.get("MADFC_API_TOKENS", "")
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, value = part.partition(":")
+        name, value = name.strip(), value.strip()
+        if name and value:
+            out[name] = value
+    single = os.environ.get("MADFC_API_TOKEN", "").strip()
+    if single and "default" not in out:
+        out.setdefault("live", single)
+    return out
+
+
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str, detail=None):
         super().__init__(message)
@@ -1681,9 +1703,13 @@ def _item_code(conn, value: str) -> str:
 class Api:
     """Read and write endpoints over one database file."""
 
-    def __init__(self, db_path: str, token: str | None = None, today=local_today):
+    def __init__(self, db_path: str, token: str | None = None, today=local_today,
+                 tokens: dict | None = None):
         self.db_path = db_path
         self.token = token if token is not None else os.environ.get("MADFC_API_TOKEN", "")
+        self.tokens = tokens if tokens is not None else _tokens_from_env()
+        if token is not None and not tokens:
+            self.tokens = {"default": token} if token else {}
         self.today = today
 
     # ------------------------------------------------------------------ entry
@@ -1705,16 +1731,20 @@ class Api:
         except ValueError as exc:
             return 400, {"error": "bad_value", "message": str(exc)}
 
-    def _authorize(self, headers: dict) -> None:
-        if not self.token:
+    def _authorize(self, headers: dict) -> str:
+        """Any configured token opens the API; each has a name so one can be revoked alone."""
+        if not self.tokens:
             raise ApiError(503, "api_not_configured",
                            "the engine has no API token set (MADFC_API_TOKEN)")
         given = headers.get("x-madfc-token", "")
         auth = headers.get("authorization", "")
         if not given and auth.lower().startswith("bearer "):
             given = auth[7:].strip()
-        if not given or not hmac.compare_digest(given, self.token):
-            raise ApiError(401, "unauthorized", "a valid API token is required")
+        if given:
+            for name, value in self.tokens.items():
+                if value and hmac.compare_digest(given, value):
+                    return name
+        raise ApiError(401, "unauthorized", "a valid API token is required")
 
     def _route(self, method: str, path: str, query: dict, headers: dict,
                raw_body: bytes) -> tuple[int, dict]:
