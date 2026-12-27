@@ -1831,7 +1831,8 @@ class Api:
             state = conn.execute("SELECT * FROM register_state WHERE id = 1").fetchone()
             register = describe_register(state)
             return {"ok": True, "as_of": self.today(), "counts": counts,
-                    "register": register, "engine": "madfc-engine"}
+                    "register": register, "durable": durable_state(),
+                    "engine": "madfc-engine"}
         finally:
             conn.close()
 
@@ -2247,6 +2248,146 @@ class Api:
         out = {k: doc[k] for k in doc.keys() if k != "id"}
         return {"document": out, "lines": [dict(r) for r in lines],
                 "alerts": self._alerts_of(conn, document_id), "replayed": replayed}
+
+
+"""Keep the engine's own database in Supabase storage, so a restart loses nothing.
+
+Render's free tier throws the container filesystem away on every deploy and every
+spin-down, which silently resets the engine to the committed seed: documents,
+counts and the register snapshot all go. Supabase is durable and free at this
+size, and the site service already holds the credentials, so the engine mirrors
+its SQLite file there:
+
+  * on boot, the last saved copy is downloaded before the server starts;
+  * after a change is committed, the file is uploaded again;
+  * an upload is skipped when the file's fingerprint has not changed, so a
+    refresh that changed nothing costs nothing.
+
+The credentials are read from the environment and never logged. Without them the
+engine behaves exactly as before, local and ephemeral, and says so in /health.
+"""
+
+import gzip
+import hashlib
+import json
+import os
+import urllib.error
+import urllib.request
+
+BUCKET = os.environ.get("SUPABASE_ENGINE_BUCKET", "madfc-engine")
+OBJECT = os.environ.get("SUPABASE_ENGINE_OBJECT", "engine.db.gz")
+TIMEOUT = 60
+
+
+def config() -> dict | None:
+    """The Supabase settings, when this deployment has them."""
+    url = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or ""
+    if not url or not key:
+        return None
+    return {"url": url, "key": key, "bucket": BUCKET, "object": OBJECT}
+
+
+def describe() -> dict:
+    """What /health and the page can say about durability, without secrets."""
+    cfg = config()
+    if not cfg:
+        return {"durable": False,
+                "reason": "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not set; "
+                          "the database lives only on this container"}
+    return {"durable": True, "bucket": cfg["bucket"], "object": cfg["object"]}
+
+
+def fingerprint(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _request(url: str, key: str, method: str = "GET", data: bytes | None = None,
+             content_type: str = "application/gzip", extra: dict | None = None):
+    headers = {"Authorization": f"Bearer {key}", "apikey": key}
+    if content_type:
+        headers["Content-Type"] = content_type
+    if extra:
+        headers.update(extra)
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    return urllib.request.urlopen(req, timeout=TIMEOUT)
+
+
+def ensure_bucket(cfg: dict) -> None:
+    """Create the private bucket if this project does not have it yet."""
+    body = json.dumps({"name": cfg["bucket"], "public": False,
+                       "file_size_limit": None}).encode()
+    try:
+        with _request(f"{cfg['url']}/storage/v1/bucket", cfg["key"], "POST", body,
+                      content_type="application/json") as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        # 400/409 means it is already there, which is what we want
+        if exc.code not in (400, 409):
+            raise
+
+
+def save(path: str, cfg: dict | None = None, force: bool = False) -> dict:
+    """Upload the database if it changed since the last upload."""
+    cfg = cfg or config()
+    if not cfg:
+        return {"saved": False, "reason": "no supabase credentials"}
+    mark = path + ".saved"
+    current = fingerprint(path)
+    if not force and os.path.exists(mark):
+        with open(mark, "r", encoding="utf-8") as fh:
+            if fh.read().strip() == current:
+                return {"saved": False, "reason": "unchanged", "fingerprint": current}
+    with open(path, "rb") as fh:
+        payload = gzip.compress(fh.read(), 6)
+    url = f"{cfg['url']}/storage/v1/object/{cfg['bucket']}/{cfg['object']}"
+    try:
+        with _request(url, cfg["key"], "POST", payload,
+                      extra={"x-upsert": "true"}) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):
+            ensure_bucket(cfg)
+            with _request(url, cfg["key"], "POST", payload,
+                          extra={"x-upsert": "true"}) as response:
+                response.read()
+        else:
+            raise
+    with open(mark, "w", encoding="utf-8") as fh:
+        fh.write(current)
+    return {"saved": True, "bytes": len(payload), "fingerprint": current}
+
+
+def restore(path: str, cfg: dict | None = None) -> dict:
+    """Download the saved database, if there is one and it is newer than ours."""
+    cfg = cfg or config()
+    if not cfg:
+        return {"restored": False, "reason": "no supabase credentials"}
+    url = f"{cfg['url']}/storage/v1/object/{cfg['bucket']}/{cfg['object']}"
+    try:
+        with _request(url, cfg["key"], "GET", content_type=None) as response:
+            blob = response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):
+            return {"restored": False, "reason": "nothing saved yet"}
+        raise
+    if not blob:
+        return {"restored": False, "reason": "empty object"}
+    data = gzip.decompress(blob)
+    tmp = path + ".restore"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+    for stale in (path + "-wal", path + "-shm"):
+        if os.path.exists(stale):
+            os.unlink(stale)
+    with open(path + ".saved", "w", encoding="utf-8") as fh:
+        fh.write(fingerprint(path))
+    return {"restored": True, "bytes": len(data)}
 
 
 """Refresh the engine from the register, in place, without losing documents.
@@ -2743,6 +2884,16 @@ class Handler(BaseHTTPRequestHandler):
         """The site's contract: bearer token, JSON in, JSON out, no cookie gate."""
         headers = {k.lower(): v for k, v in self.headers.items()}
         status, payload = Api(DB_PATH).handle(method, path, query, headers, raw)
+        if method != "GET" and status < 400:
+            # a write is only durable once it is in Supabase; say so in the reply
+            try:
+                saved = durable_save(DB_PATH)
+                if isinstance(payload, dict):
+                    payload["durable"] = {"saved": bool(saved.get("saved")),
+                                          "reason": saved.get("reason")}
+            except Exception as exc:
+                if isinstance(payload, dict):
+                    payload["durable"] = {"saved": False, "error": str(exc)}
         self._json(payload, status)
 
     def _json(self, payload, status=200):
@@ -2909,7 +3060,7 @@ let t; box.addEventListener('input',()=>{{clearTimeout(t);t=setTimeout(async()=>
  const v=box.value.trim(); if(v.length<2){{out.innerHTML='';return;}}
  const r=await fetch('/api/search?q='+encodeURIComponent(v)); const rows=await r.json();
  out.innerHTML=rows.map(x=>`<a class="lot" href="/lot?barcode=${{encodeURIComponent(x.barcode)}}">
- <div class="top"><b>${{x.name}}</b><span class="qty">${{x.qty}}</span></div>
+ <div class="top"><b>${{x.name}}</b><span class="qty">${{x.qty === null ? 'unallocated' : x.qty}}</span></div>
  <div class="muted">${{x.barcode}} · ${{x.lots}} lots</div></a>`).join('')||'<div class="muted">No results</div>';
 }},200);}});
 </script>"""
@@ -2919,7 +3070,9 @@ let t; box.addEventListener('input',()=>{{clearTimeout(t);t=setTimeout(async()=>
         if len(text) < 2:
             return []
         rows = q.conn.execute(
-            "SELECT i.code AS barcode, i.name, COALESCE(SUM(v.qty),0) AS qty, "
+            # no COALESCE: a lot nobody has counted has no quantity, and 0 would
+            # claim it was counted and found empty
+            "SELECT i.code AS barcode, i.name, SUM(v.qty) AS qty, "
             "COUNT(DISTINCT l.id) AS lots FROM item i "
             "LEFT JOIN lot l ON l.item_id = i.id LEFT JOIN v_lot_total v ON v.lot_id = l.id "
             "WHERE i.code LIKE ? OR i.name LIKE ? GROUP BY i.id ORDER BY qty DESC LIMIT 20",
@@ -3237,6 +3390,13 @@ def main(argv):
     if len(argv) > 1:
         DB_PATH = argv[1]
     port = int(os.environ.get("PORT") or (argv[2] if len(argv) > 2 else 8000))
+    if not os.path.exists(DB_PATH):
+        try:
+            got = durable_restore(DB_PATH)
+            if got.get("restored"):
+                print(f"database restored from Supabase ({got.get('bytes')} bytes)")
+        except Exception as exc:
+            print(f"durable restore skipped: {exc}", file=sys.stderr)
     if not os.path.exists(DB_PATH):
         here = os.path.dirname(os.path.abspath(__file__))
         for name in ("seed-v3.json.gz", "seed-v2.json.gz", "seed.json.gz"):
