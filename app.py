@@ -2265,7 +2265,9 @@ Nothing here touches Odoo or the sheets: it consumes a snapshot the caller
 already read.
 """
 
+import gzip
 import json
+import os
 import re
 import statistics
 from datetime import date, datetime, timezone
@@ -2461,9 +2463,64 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         stats["lots_after"] = conn.execute(
             "SELECT COUNT(*) n FROM lot WHERE retired_at IS NULL").fetchone()["n"]
         stats["imported_at"] = imported_at
+        try:
+            save_snapshot(db_path, rows, source, imported_at)
+            stats["snapshot_saved"] = True
+        except OSError as exc:
+            # a read-only filesystem must not fail an accepted import
+            stats["snapshot_saved"] = False
+            stats["snapshot_error"] = str(exc)
         return stats
     finally:
         conn.close()
+
+
+SNAPSHOT_ENV = "MADFC_SNAPSHOT_FILE"
+
+
+def snapshot_path(db_path: str) -> str:
+    """Where the last accepted register snapshot lives, so a restart keeps it."""
+    return os.environ.get(SNAPSHOT_ENV) or os.path.join(
+        os.path.dirname(os.path.abspath(db_path)), "register-last.json.gz")
+
+
+def save_snapshot(db_path: str, rows, source: str, imported_at) -> str:
+    """Write the snapshot the engine just accepted, atomically, next to the db."""
+    path = snapshot_path(db_path)
+    payload = json.dumps({"source": source, "read_at": imported_at, "rows": rows},
+                         ensure_ascii=False).encode("utf-8")
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(gzip.compress(payload, 6))
+    os.replace(tmp, path)
+    return path
+
+
+def restore_snapshot(db_path: str, guard: bool = False) -> dict | None:
+    """Reload the last accepted snapshot on boot.
+
+    A restart must change nothing a reader can see: same lots, same imported_at.
+    The stored snapshot is the engine's own last good read, so it is applied
+    without the short-read guard unless the caller asks for it.
+    """
+    path = snapshot_path(db_path)
+    if not os.path.exists(path):
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            snap = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    rows = snap.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return None
+    current = register_state(db_path)
+    if current and current.get("imported_at") and snap.get("read_at"):
+        if str(current["imported_at"]) >= str(snap["read_at"]):
+            return None          # the database already holds this read or a newer one
+    return apply_snapshot(db_path, {"rows": rows},
+                          source=snap.get("source") or "stored snapshot",
+                          imported_at=snap.get("read_at"), guard=guard)
 
 
 STALE_AFTER_MINUTES = 60
@@ -2551,7 +2608,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from datetime import date
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -2613,6 +2670,45 @@ def qty_txt(value) -> str:
 def esc(value) -> str:
     return (str(value) if value is not None else "").replace("&", "&amp;").replace(
         "<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _age_text(minutes: int) -> str:
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rest = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h {rest} min" if rest else f"{hours} h"
+    days, hours = divmod(hours, 24)
+    return f"{days} d {hours} h" if hours else f"{days} d"
+
+
+def register_notice(conn) -> str:
+    """One line on every screen: how old the register data is, in plain words.
+
+    A stale register is the failure that looks like success - the page works, the
+    dates are just wrong - so it gets the alarm styling, not a footnote.
+    """
+    from .refresh import describe_register
+    state = conn.execute("SELECT * FROM register_state WHERE id = 1").fetchone()
+    reg = describe_register(dict(state) if state else None)
+    if not reg or not reg.get("imported_at"):
+        return ('<div class="alert">The register has not been read yet. Dates on this '
+                'screen are from the last import and may be old.</div>')
+    when = str(reg["imported_at"])
+    try:
+        stamp = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        shown = stamp.strftime("%d %b, %H:%M")
+    except ValueError:
+        shown = when
+    age = reg.get("age_minutes")
+    if age is None:
+        return (f'<div class="alert">Register last read {esc(shown)}; its age cannot be '
+                'worked out. Treat the dates as old.</div>')
+    if reg.get("stale"):
+        return (f'<div class="alert">Register data is {_age_text(age)} old - last read '
+                f'{esc(shown)}. The 15-minute refresh has not run since.</div>')
+    return (f'<div class="muted">Register read {_age_text(age)} ago '
+            f'({esc(shown)}) · {reg.get("rows", 0):,} rows</div>')
 
 
 def page(title: str, body: str, back: str = "/") -> str:
@@ -2789,6 +2885,7 @@ class Handler(BaseHTTPRequestHandler):
             f"<tr><td>{esc(d['number'])}</td><td>{esc(d['doc_type'])}</td>"
             f"<td>{esc(d['author'])}</td><td>{esc(d['status'])}</td></tr>" for d in docs)
         return f"""
+{register_notice(q.conn)}
 <div class="card"><h2>Search or scan</h2>
 <form class="search" action="/scan" method="get">
 <input name="barcode" placeholder="Item name or barcode" {focus} autocomplete="off">
@@ -3048,7 +3145,7 @@ and the old lot stays in the record at zero.</div>
         over_rows = "".join(
             row(r["item_name"], f"{r['barcode']} · was due {r['return_due_date']} · {qty_txt(r['qty'])}")
             for r in returns["overdue"][:20])
-        return f"""<div class="card"><h2>Summary</h2>
+        return f"""{register_notice(q.conn)}<div class="card"><h2>Summary</h2>
 <div class="muted">Issued after expiry: {counts['expired']} · Below minimum shelf life: {counts['short_life']}</div>
 <div class="muted">Expired: {len(expired)} lots · Returns due this week: {len(returns['due_this_week'])} · Overdue: {len(returns['overdue'])}</div>
 <div class="muted">Lots with a counted quantity: {sum(1 for r in expired if r['qty'] is not None)} expired · {returns['counted_due']} due this week · {returns['counted_overdue']} overdue. The rest are listed by their register dates and are unallocated.</div></div>
@@ -3156,6 +3253,14 @@ def main(argv):
     conn = connect(DB_PATH)
     ensure_locations(conn)
     conn.close()
+    # a restart must not change what a reader sees: reload the last accepted read
+    try:
+        restored = restore_snapshot(DB_PATH)
+        if restored:
+            print(f"register restored from the stored snapshot: {restored.get('read_rows')} rows, "
+                  f"imported_at {restored.get('imported_at')}")
+    except Exception as exc:                     # never block the server on a bad snapshot
+        print(f"register restore skipped: {exc}", file=sys.stderr)
     server = ThreadingHTTPServer((os.environ.get("HOST", "0.0.0.0"), port), Handler)
     print(f"serving {DB_PATH} on http://127.0.0.1:{port}")
     try:
