@@ -2399,7 +2399,7 @@ import urllib.request
 
 BUCKET = os.environ.get("SUPABASE_ENGINE_BUCKET", "madfc-engine")
 OBJECT = os.environ.get("SUPABASE_ENGINE_OBJECT", "engine.db.gz")
-TIMEOUT = 60
+SUPABASE_TIMEOUT = 60
 
 
 def config() -> dict | None:
@@ -2437,7 +2437,7 @@ def _request(url: str, key: str, method: str = "GET", data: bytes | None = None,
     if extra:
         headers.update(extra)
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    return urllib.request.urlopen(req, timeout=TIMEOUT)
+    return urllib.request.urlopen(req, timeout=SUPABASE_TIMEOUT)
 
 
 def ensure_bucket(cfg: dict) -> None:
@@ -2891,7 +2891,7 @@ def _current_stock_rows(conn) -> int:
     return conn.execute("SELECT COUNT(*) n FROM item_stock").fetchone()["n"]
 
 
-def check_read(db_path: str, rows, guard: bool = True) -> None:
+def check_stock_read(db_path: str, rows, guard: bool = True) -> None:
     """Refuse a read that cannot be the whole warehouse."""
     if not guard:
         return
@@ -2917,7 +2917,7 @@ def apply_stock_snapshot(db_path: str, snapshot: dict, *, source: str = "odoo",
     rows = snapshot.get("rows")
     if not isinstance(rows, list) or not rows:
         raise RefreshRefused("read_failed", "the stock snapshot has no rows", {})
-    check_read(db_path, rows, guard=guard)
+    check_stock_read(db_path, rows, guard=guard)
     read_at = read_at or snapshot.get("read_at") or now_utc()
     stats = {"read_rows": len(rows), "new_items": 0, "updated_items": 0,
              "zeroed": 0, "unchanged": 0, "skipped_rows": 0, "read_at": read_at}
@@ -2997,7 +2997,7 @@ import urllib.request
 
 
 LOCATIONS = ("FC/Stock/MADFC", "MADFC-RETURN")
-TIMEOUT = 60
+ODOO_TIMEOUT = 60
 
 
 def settings() -> dict | None:
@@ -3025,7 +3025,7 @@ def _rpc(cfg: dict, service: str, method: str, args: list):
                           "params": {"service": service, "method": method, "args": args}}).encode()
     request = urllib.request.Request(cfg["url"], data=payload,
                                      headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+    with urllib.request.urlopen(request, timeout=ODOO_TIMEOUT) as response:
         body = json.loads(response.read().decode("utf-8"))
     if "error" in body:
         message = body["error"].get("data", {}).get("message") or body["error"].get("message")
