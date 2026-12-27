@@ -2383,20 +2383,18 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             stats["new_items"] += 1
 
         # ---- lots: create what is new, refresh the register's own words
-        existing = {}
-        counts: dict[str, int] = {}
-        for lot in conn.execute("SELECT * FROM lot"):
+        # One lot per register occurrence, matched one to one. The register lists
+        # the same identity more than once on purpose, so a key maps to a list of
+        # lots, oldest first, and each row consumes one. Matching a key to a
+        # single lot would leave the extra occurrences unmatched and let a
+        # duplicate lot survive after its row disappeared.
+        existing: dict[str, list[dict]] = {}
+        for lot in conn.execute("SELECT * FROM lot ORDER BY created_at, rowid"):
             key = f"{lot['barcode']}|{lot['production_date']}|{lot['expiry_date']}"
-            existing.setdefault(key, lot)
-            counts[key] = counts.get(key, 0) + 1
+            existing.setdefault(key, []).append(lot)
+        counts: dict[str, int] = {key: len(lots) for key, lots in existing.items()}
+        created: dict[str, int] = {}
         seen_keys = set()
-        row_counts: dict[str, int] = {}
-        for row in rows:
-            prod = parse_register_date(row.get("production"))
-            exp = parse_register_date(row.get("expiry"))
-            if prod and exp and exp > prod:
-                k = f"{str(row['barcode']).strip()}|{prod.isoformat()}|{exp.isoformat()}"
-                row_counts[k] = row_counts.get(k, 0) + 1
         for row in rows:
             barcode = str(row["barcode"]).strip()
             prod = parse_register_date(row.get("production"))
@@ -2406,19 +2404,20 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
                 continue
             key = f"{barcode}|{prod.isoformat()}|{exp.isoformat()}"
             seen_keys.add(key)
-            lot = existing.get(key)
-            wanted_count = row_counts.get(key, 1)
-            if lot is None or counts.get(key, 0) < wanted_count:
+            pool = existing.get(key) or []
+            lot = pool.pop(0) if pool else None
+            if lot is None:
                 # the register can list the same identity more than once; keep
                 # each occurrence visible as its own lot, as the import does
                 e.create_lot(items[barcode], barcode, prod.isoformat(), exp.isoformat(),
                              received_on=imported_at[:10],
-                             allow_duplicate=(counts.get(key, 0) > 0),
+                             allow_duplicate=(counts.get(key, 0) > 0
+                                              or created.get(key, 0) > 0),
                              source_ref=f"register row {row.get('row')}",
                              register_location=(row.get("location") or None),
                              vendor_text=(row.get("vendor") or None),
                              policy_text=(row.get("window") or None))
-                counts[key] = counts.get(key, 0) + 1
+                created[key] = created.get(key, 0) + 1
                 stats["new_lots"] += 1
                 continue
             wanted = ((row.get("location") or None), (row.get("vendor") or None),
@@ -2433,10 +2432,10 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             else:
                 stats["unchanged_lots"] += 1
 
-        # ---- lots the register no longer lists
-        for key, lot in existing.items():
-            if key in seen_keys:
-                continue
+        # ---- lots the register no longer lists: whole keys, and the extra
+        # occurrences of a key the register now lists fewer times
+        leftover = [(key, lot) for key, lots in existing.items() for lot in lots]
+        for key, lot in leftover:
             has_documents = conn.execute(
                 "SELECT 1 FROM stock_move WHERE lot_id = ? LIMIT 1", (lot["id"],)).fetchone()
             if has_documents:
