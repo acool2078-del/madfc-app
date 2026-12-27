@@ -198,6 +198,15 @@ CREATE TABLE IF NOT EXISTS register_state (
   note          TEXT
 );
 
+-- When Odoo was last read, beside the register's own freshness row.
+CREATE TABLE IF NOT EXISTS stock_state (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  imported_at TEXT,
+  rows        INTEGER,
+  source      TEXT,
+  note        TEXT
+);
+
 CREATE TABLE IF NOT EXISTS item_stock (
   item_id   TEXT PRIMARY KEY REFERENCES item(id),
   qty       REAL NOT NULL,
@@ -1822,9 +1831,9 @@ class Api:
                 return 200, self._item(query)
             if path == "/api/v1/alerts":
                 return 200, self._alerts(query)
-            if path == "/api/v1/register-snapshot":
+            if path in ("/api/v1/register-snapshot", "/api/v1/stock-snapshot"):
                 raise ApiError(405, "method_not_allowed",
-                               "the register snapshot is posted, not fetched")
+                               "the snapshot is posted, not fetched")
             if path == "/api/v1/lots":
                 return 200, self._lots(query)
             if path == "/api/v1/documents":
@@ -1845,6 +1854,8 @@ class Api:
                 return self._correct(body, key)
             if path == "/api/v1/reverse":
                 return self._reverse(body, key)
+            if path == "/api/v1/stock-snapshot":
+                return self._stock_snapshot(body)
             if path == "/api/v1/register-snapshot":
                 return self._register_snapshot(body)
             raise ApiError(404, "not_found", f"no such endpoint: POST {path}")
@@ -1879,12 +1890,28 @@ class Api:
             counts["retired_lots"] = conn.execute(
                 "SELECT COUNT(*) n FROM lot WHERE retired_at IS NOT NULL").fetchone()["n"]
             state = conn.execute("SELECT * FROM register_state WHERE id = 1").fetchone()
-            register = describe_register(state)
+            register = describe_register(dict(state) if state else None)
+            stock = stock_state(self.db_path)
             return {"ok": True, "as_of": self.today(), "counts": counts,
-                    "register": register, "durable": describe_durability(),
+                    "register": register,
+                    "stock": describe_register(stock) if stock else None,
+                    "durable": describe_durability(), "odoo_reader": describe_odoo_reader(),
                     "engine": "madfc-engine"}
         finally:
             conn.close()
+
+    def _stock_snapshot(self, body: dict) -> tuple[int, dict]:
+        """Odoo's quantities, pushed by the reader; the engine guards, then applies."""
+        rows = body.get("rows")
+        if not isinstance(rows, list) or not rows:
+            raise ApiError(400, "missing_field", "rows must be a non-empty list")
+        try:
+            stats = apply_stock_snapshot(self.db_path, {"rows": rows},
+                                         source=str(body.get("source") or "odoo"),
+                                         read_at=body.get("read_at") or None)
+        except RefreshRefused as exc:
+            return 409, {"error": exc.code, "message": exc.message, "detail": exc.detail}
+        return 200, stats
 
     def _register_snapshot(self, body: dict) -> tuple[int, dict]:
         """The publisher pushes what it read; the engine guards, then applies it.
@@ -2830,6 +2857,234 @@ def refresh_from_url(db_path: str, url: str, *, attempts: int = 3,
                          {"attempts": attempts})
 
 
+"""Quantities from Odoo, applied to the engine as a snapshot.
+
+Two jobs in one place, because they are the same read:
+
+  * an item exists because Odoo holds stock for its barcode, whether or not the
+    expiry register has a row for it - otherwise a product with stock cannot be
+    searched, counted or scanned;
+  * the quantity on that item is Odoo's, refreshed on the same timer as the
+    register.
+
+A read that looks partial is refused and nothing is applied, exactly like the
+register: a stale quantity is bad, a truncated one is worse.
+"""
+
+
+
+def stock_state(db_path: str) -> dict | None:
+    """When Odoo was last read, for the screens that show freshness."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM stock_state WHERE id = 1").fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _current_items(conn) -> int:
+    return conn.execute("SELECT COUNT(*) n FROM item").fetchone()["n"]
+
+
+def _current_stock_rows(conn) -> int:
+    return conn.execute("SELECT COUNT(*) n FROM item_stock").fetchone()["n"]
+
+
+def check_read(db_path: str, rows, guard: bool = True) -> None:
+    """Refuse a read that cannot be the whole warehouse."""
+    if not guard:
+        return
+    if len(rows) < 50:
+        raise RefreshRefused("read_too_short",
+                             f"the stock read has {len(rows)} barcodes, which is too few to be real",
+                             {"rows": len(rows)})
+    conn = connect(db_path)
+    try:
+        held = _current_stock_rows(conn)
+    finally:
+        conn.close()
+    if held and len(rows) < held / 2:
+        raise RefreshRefused("read_too_short",
+                             f"the stock read has {len(rows)} barcodes against {held} on the engine, "
+                             "which looks like a partial read",
+                             {"rows": len(rows), "engine_stock_rows": held})
+
+
+def apply_stock_snapshot(db_path: str, snapshot: dict, *, source: str = "odoo",
+                         read_at: str | None = None, guard: bool = True) -> dict:
+    """Create missing items and set every quantity to what Odoo says."""
+    rows = snapshot.get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise RefreshRefused("read_failed", "the stock snapshot has no rows", {})
+    check_read(db_path, rows, guard=guard)
+    read_at = read_at or snapshot.get("read_at") or now_utc()
+    stats = {"read_rows": len(rows), "new_items": 0, "updated_items": 0,
+             "zeroed": 0, "unchanged": 0, "skipped_rows": 0, "read_at": read_at}
+    conn = connect(db_path)
+    try:
+        e = Engine(conn)
+        seen = set()
+        for row in rows:
+            barcode = str(row.get("barcode") or "").strip()
+            if not barcode:
+                stats["skipped_rows"] += 1
+                continue
+            seen.add(barcode)
+            name = (row.get("product") or "").strip() or f"Odoo item {barcode}"
+            qty = row.get("on_hand")
+            try:
+                qty = float(qty)
+            except (TypeError, ValueError):
+                stats["skipped_rows"] += 1
+                continue
+            item = conn.execute("SELECT id FROM item WHERE code = ?", (barcode,)).fetchone()
+            if item is None:
+                # an item exists because Odoo holds stock for it, register or no register
+                item_id = e.add_item(barcode, name, barcodes=[barcode])
+                stats["new_items"] += 1
+            else:
+                item_id = item["id"]
+            existing = conn.execute("SELECT qty FROM item_stock WHERE item_id = ?",
+                                    (item_id,)).fetchone()
+            if existing is None:
+                conn.execute("INSERT INTO item_stock (item_id, qty, source, read_at) "
+                             "VALUES (?,?,?,?)", (item_id, qty, source, read_at))
+                stats["updated_items"] += 1
+            elif abs(float(existing["qty"]) - qty) > 1e-9:
+                conn.execute("UPDATE item_stock SET qty = ?, source = ?, read_at = ? "
+                             "WHERE item_id = ?", (qty, source, read_at, item_id))
+                stats["updated_items"] += 1
+            else:
+                conn.execute("UPDATE item_stock SET read_at = ? WHERE item_id = ?",
+                             (read_at, item_id))
+                stats["unchanged"] += 1
+        # a barcode the read no longer carries holds nothing: the read covers the
+        # whole warehouse, so its absence is an answer, not a gap
+        for stock in conn.execute("SELECT s.item_id, i.code FROM item_stock s "
+                                  "JOIN item i ON i.id = s.item_id").fetchall():
+            if stock["code"] in seen:
+                continue
+            conn.execute("UPDATE item_stock SET qty = 0, source = ?, read_at = ? "
+                         "WHERE item_id = ?", (source, read_at, stock["item_id"]))
+            stats["zeroed"] += 1
+        conn.execute(
+            "INSERT INTO stock_state (id, imported_at, rows, source, note) VALUES (1,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET imported_at = excluded.imported_at, "
+            "rows = excluded.rows, source = excluded.source, note = excluded.note",
+            (read_at, len(rows), source,
+             f"{stats['new_items']} new items, {stats['updated_items']} updated, "
+             f"{stats['zeroed']} zeroed"))
+        conn.commit()
+        stats["items_after"] = _current_items(conn)
+        return stats
+    finally:
+        conn.close()
+
+
+"""Read quantities from Odoo, read-only, from inside the engine.
+
+Odoo is the source of quantities, so the engine reads it on the same timer as the
+register. The connection settings come from the environment; without them the
+reader is simply off and /health says the stock read has never happened.
+
+Only read methods are used. Nothing here can write to Odoo.
+"""
+
+import json
+import os
+import urllib.request
+
+
+LOCATIONS = ("FC/Stock/MADFC", "MADFC-RETURN")
+TIMEOUT = 60
+
+
+def settings() -> dict | None:
+    url = (os.environ.get("ODOO_URL") or "").rstrip("/")
+    db = os.environ.get("ODOO_DATABASE") or ""
+    login = os.environ.get("ODOO_USERNAME") or ""
+    key = os.environ.get("ODOO_API_KEY") or ""
+    if not (url and db and login and key):
+        return None
+    return {"url": url if url.endswith("/jsonrpc") else url + "/jsonrpc",
+            "db": db, "login": login, "key": key}
+
+
+def describe_odoo_reader() -> dict:
+    cfg = settings()
+    if not cfg:
+        return {"configured": False,
+                "reason": "ODOO_URL, ODOO_DATABASE, ODOO_USERNAME and ODOO_API_KEY "
+                          "are not all set"}
+    return {"configured": True, "login": cfg["login"]}
+
+
+def _rpc(cfg: dict, service: str, method: str, args: list):
+    payload = json.dumps({"jsonrpc": "2.0", "method": "call",
+                          "params": {"service": service, "method": method, "args": args}}).encode()
+    request = urllib.request.Request(cfg["url"], data=payload,
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        body = json.loads(response.read().decode("utf-8"))
+    if "error" in body:
+        message = body["error"].get("data", {}).get("message") or body["error"].get("message")
+        raise RuntimeError(f"{method}: {message}")
+    return body.get("result")
+
+
+def execute_kw(cfg: dict, uid: int, model: str, method: str, args: list, kwargs=None):
+    return _rpc(cfg, "object", "execute_kw",
+                [cfg["db"], uid, cfg["key"], model, method, args, kwargs or {}])
+
+
+def read_stock(cfg: dict | None = None) -> list[dict]:
+    """Every barcode with a quantity at the two MADFC locations."""
+    cfg = cfg or settings()
+    if not cfg:
+        raise RuntimeError("no Odoo settings")
+    uid = _rpc(cfg, "common", "authenticate", [cfg["db"], cfg["login"], cfg["key"], {}])
+    if not uid:
+        raise RuntimeError("Odoo refused the login")
+    places = execute_kw(cfg, uid, "stock.location", "search_read",
+                        [[("complete_name", "in", list(LOCATIONS))]],
+                        {"fields": ["id", "complete_name"]})
+    ids = [p["id"] for p in places]
+    if not ids:
+        raise RuntimeError("neither MADFC location was found")
+    quants = execute_kw(cfg, uid, "stock.quant", "search_read",
+                        [[("location_id", "in", ids)]],
+                        {"fields": ["product_id", "quantity"]})
+    totals: dict[int, float] = {}
+    for quant in quants:
+        product = quant["product_id"]
+        pid = product[0] if isinstance(product, list) else product
+        totals[pid] = totals.get(pid, 0.0) + float(quant.get("quantity") or 0)
+    rows = []
+    if totals:
+        products = execute_kw(cfg, uid, "product.product", "read",
+                              [list(totals)], {"fields": ["barcode", "name", "default_code"]})
+        for product in products:
+            barcode = (product.get("barcode") or product.get("default_code") or "").strip()
+            if not barcode:
+                continue
+            rows.append({"barcode": barcode, "product": product.get("name") or "",
+                         "on_hand": round(totals.get(product["id"], 0.0), 4)})
+    return rows
+
+
+def refresh_stock(db_path: str, *, attempts: int = 3) -> dict:
+    """Read Odoo and apply it; a bad read is retried and never applied."""
+    last = None
+    for _ in range(attempts):
+        try:
+            rows = read_stock()
+            return apply_stock_snapshot(db_path, {"rows": rows}, source="Odoo stock.quant")
+        except Exception as exc:                     # noqa: BLE001 - retried below
+            last = exc
+    raise RuntimeError(f"the Odoo read failed {attempts} times: {last}")
+
+
 """MADFC phone screens: a small server over the imported engine copy.
 
     python3 -m madfc.web [db-path] [port]
@@ -3460,10 +3715,10 @@ def start_refresher():
     credentials, which live with the publisher, not here.
     """
     url = (os.environ.get("MADFC_REGISTER_URL") or "").strip()
+    minutes = int(os.environ.get("MADFC_REFRESH_MINUTES") or 15)
     if not url:
         print("register refresh: no MADFC_REGISTER_URL set, serving the last import")
-        return None
-    minutes = int(os.environ.get("MADFC_REFRESH_MINUTES") or 15)
+        return start_stock_refresher(minutes)
 
     def loop():
         while True:
@@ -3478,7 +3733,27 @@ def start_refresher():
     thread = threading.Thread(target=loop, name="register-refresh", daemon=True)
     thread.start()
     print(f"register refresh: every {minutes} minutes from {url}")
-    return thread
+    return start_stock_refresher(minutes)
+
+
+def start_stock_refresher(minutes: int):
+    """Odoo's quantities on the same timer, when the connection is configured."""
+    if describe_odoo_reader().get("configured"):
+        def stock_loop():
+            while True:
+                started = time.time()
+                try:
+                    stats = refresh_stock(DB_PATH)
+                    print(f"odoo stock refresh ok: {stats}")
+                except Exception as exc:
+                    print(f"odoo stock refresh refused: {exc}", file=sys.stderr)
+                time.sleep(max(60, minutes * 60 - (time.time() - started)))
+
+        thread = threading.Thread(target=stock_loop, name="stock-refresh", daemon=True)
+        thread.start()
+        print(f"odoo stock refresh: every {minutes} minutes")
+        return thread
+    return None
 
 
 def main(argv):
