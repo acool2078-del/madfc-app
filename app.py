@@ -1795,6 +1795,8 @@ class Api:
                 return self._count(body, key)
             if path == "/api/v1/correct":
                 return self._correct(body, key)
+            if path == "/api/v1/reverse":
+                return self._reverse(body, key)
             if path == "/api/v1/register-snapshot":
                 return self._register_snapshot(body)
             raise ApiError(404, "not_found", f"no such endpoint: POST {path}")
@@ -2147,6 +2149,52 @@ class Api:
             lines.append(line)
         return self._post("count", body, key, lines,
                           reason=_text(body, "reason", required=False, default="count"))
+
+    def _reverse(self, body: dict, key) -> tuple[int, dict]:
+        """Reverse a posted document: nothing is deleted, everything stays visible.
+
+        The original keeps its lines and gains status "reversed"; the reversal is
+        its own document with its own number, author, date and reason; the balance
+        goes back to what it was before the original posted.
+        """
+        ref = _text(body, "document", required=False, default=None) or \
+            _text(body, "document_id", required=False, default=None) or \
+            _text(body, "number", required=False, default=None)
+        if not ref:
+            raise ApiError(400, "missing_field", "pass document, document_id or number")
+        author = _text(body, "author", required=False, default="team")
+        day = _text(body, "business_date", required=False,
+                    default=_text(body, "date", required=False, default=self.today()))
+        reason = _text(body, "reason", required=False, default=None)
+        conn = connect(self.db_path)
+        try:
+            doc = conn.execute("SELECT * FROM document WHERE id = ? OR number = ?",
+                               (ref, ref)).fetchone()
+            if doc is None:
+                raise ApiError(404, "no_document", f"unknown document {ref}")
+            if doc["doc_type"] == "reversal":
+                raise ApiError(400, "cannot_reverse_a_reversal",
+                               "a reversal cannot itself be reversed")
+            already = conn.execute(
+                "SELECT number FROM document WHERE reverses_document_id = ? AND status = 'posted'",
+                (doc["id"],)).fetchone()
+            if already or doc["status"] == "reversed":
+                name = already["number"] if already else "an earlier reversal"
+                raise ApiError(409, "already_reversed",
+                               f"{doc['number']} was already reversed by {name}",
+                               {"document": doc["number"], "reversal": name})
+            if doc["status"] != "posted":
+                raise ApiError(409, "not_posted",
+                               f"{doc['number']} is {doc['status']}, so there is nothing to reverse",
+                               {"document": doc["number"], "status": doc["status"]})
+            e = Engine(conn)
+            if not reason:
+                reason = f"reversal of {doc['number']}"
+            reversal = e.reverse(doc["id"], author, day, reason=reason)
+            new_id = reversal["id"]
+            return 201, self._document_payload(conn, new_id, replayed=False)
+        finally:
+            conn.close()
 
     def _correct(self, body: dict, key) -> tuple[int, dict]:
         lot_id = _text(body, "lot_id")
