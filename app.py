@@ -1834,6 +1834,8 @@ class Api:
             if path in ("/api/v1/register-snapshot", "/api/v1/stock-snapshot"):
                 raise ApiError(405, "method_not_allowed",
                                "the snapshot is posted, not fetched")
+            if path == "/api/v1/odoo-check":
+                return 200, diagnose_odoo()
             if path == "/api/v1/lots":
                 return 200, self._lots(query)
             if path == "/api/v1/documents":
@@ -3101,6 +3103,68 @@ def refresh_stock(db_path: str, *, attempts: int = 3) -> dict:
             last = exc
     record_stock_error(db_path, str(last))
     raise RuntimeError(f"the Odoo read failed {attempts} times: {last}")
+
+
+def _masked(value: str) -> str:
+    if not value:
+        return "(empty)"
+    return f"{value[:3]}...{value[-2:]} (len {len(value)})" if len(value) > 6 else "(short)"
+
+
+def _post(url: str, payload: dict, key: str | None = None) -> dict:
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["X-Odoo-Api-Key"] = key
+    request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def diagnose_odoo(cfg: dict | None = None) -> dict:
+    """Say exactly what this client sends, and which way of sending it works.
+
+    The key is never included, only its shape. Every attempt is a read.
+    """
+    cfg = cfg or settings()
+    if not cfg:
+        return {"configured": False, "reason": describe_odoo_reader()["reason"]}
+    url = cfg["url"]
+    base = url[:-len("/jsonrpc")] if url.endswith("/jsonrpc") else url
+    report = {
+        "configured": True,
+        "url": url,
+        "url_without_jsonrpc": base,
+        "db": cfg["db"],
+        "login": cfg["login"],
+        "key": _masked(cfg["key"]),
+        "attempts": [],
+    }
+
+    def attempt(name, fn):
+        try:
+            report["attempts"].append({"name": name, "ok": True, "result": fn()})
+        except Exception as exc:                     # noqa: BLE001 - reported, not raised
+            report["attempts"].append({"name": name, "ok": False, "error": str(exc)[:300]})
+
+    def rpc(service, method, args, target=url):
+        body = _post(target, {"jsonrpc": "2.0", "method": "call",
+                              "params": {"service": service, "method": method, "args": args}})
+        if "error" in body:
+            raise RuntimeError(body["error"].get("data", {}).get("message")
+                               or body["error"].get("message"))
+        return body.get("result")
+
+    attempt("common.authenticate(db, login, key, {})",
+            lambda: rpc("common", "authenticate", [cfg["db"], cfg["login"], cfg["key"], {}]))
+    attempt("common.authenticate(db, login, key)",
+            lambda: rpc("common", "authenticate", [cfg["db"], cfg["login"], cfg["key"]]))
+    attempt("common.login(db, login, key)",
+            lambda: rpc("common", "login", [cfg["db"], cfg["login"], cfg["key"]]))
+    attempt("web/session/authenticate",
+            lambda: _post(f"{base}/web/session/authenticate",
+                          {"jsonrpc": "2.0", "params": {"db": cfg["db"], "login": cfg["login"],
+                                                        "password": cfg["key"]}}).get("result"))
+    return report
 
 
 """MADFC phone screens: a small server over the imported engine copy.
