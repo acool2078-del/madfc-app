@@ -271,12 +271,19 @@ BEGIN SELECT RAISE(ABORT, 'lot identity is immutable'); END;
 -- -------------------------------------------------------------- balance views
 -- Balances are computed from the ledger, so no code path can write a balance.
 
+-- A reversal leaves no trace in the balance: the reversed document's moves and
+-- the reversal's own moves are both left out, so a lot whose only document was a
+-- reversed count is uncounted again, not counted at zero.
 CREATE VIEW IF NOT EXISTS v_lot_location AS
 SELECT lot_id, location_id, SUM(delta) AS qty
 FROM (
-  SELECT lot_id, to_location_id   AS location_id,  qty AS delta FROM stock_move WHERE to_location_id   IS NOT NULL
+  SELECT m.lot_id, m.to_location_id   AS location_id,  m.qty AS delta
+    FROM stock_move m JOIN document d ON d.id = m.document_id
+   WHERE m.to_location_id   IS NOT NULL AND d.status = 'posted' AND d.doc_type <> 'reversal'
   UNION ALL
-  SELECT lot_id, from_location_id AS location_id, -qty AS delta FROM stock_move WHERE from_location_id IS NOT NULL
+  SELECT m.lot_id, m.from_location_id AS location_id, -m.qty AS delta
+    FROM stock_move m JOIN document d ON d.id = m.document_id
+   WHERE m.from_location_id IS NOT NULL AND d.status = 'posted' AND d.doc_type <> 'reversal'
 )
 GROUP BY lot_id, location_id
 HAVING SUM(delta) <> 0;
@@ -327,8 +334,10 @@ def connect(path: str = ":memory:") -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
-    conn.executescript(SCHEMA_SQL)
+    schema = SCHEMA_SQL
+    conn.executescript(schema)
     _migrate(conn)
+    _refresh_views(conn, schema)
     return conn
 
 
@@ -339,6 +348,21 @@ LOT_COLUMNS = {
     "retired_at": "TEXT",
     "retired_reason": "TEXT",
 }
+
+
+BALANCE_VIEWS = ("v_item_total", "v_lot_all_locations", "v_lot_total", "v_lot_location")
+
+
+def _refresh_views(conn: sqlite3.Connection, schema: str) -> None:
+    """Rebuild the balance views when their definition predates reversals."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'v_lot_location'"
+    ).fetchone()
+    if row is None or "document" in (row["sql"] or ""):
+        return
+    for name in BALANCE_VIEWS:
+        conn.execute(f"DROP VIEW IF EXISTS {name}")
+    conn.executescript(schema)
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
