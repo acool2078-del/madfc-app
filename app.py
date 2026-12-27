@@ -1953,6 +1953,10 @@ class Api:
             q = Queries(conn)
             if barcode:
                 view = q.product_view(_item_code(conn, barcode))
+                stock = conn.execute(
+                    "SELECT s.qty FROM item_stock s JOIN item i ON i.id = s.item_id "
+                    "WHERE i.code = ?", (barcode,)).fetchone()
+                view["odoo_qty"] = None if stock is None else float(stock["qty"])
                 if not view.get("found"):
                     raise ApiError(404, "no_item", f"nothing for barcode {barcode}")
                 view["as_of"] = self.today()
@@ -3426,7 +3430,7 @@ let t; box.addEventListener('input',()=>{{clearTimeout(t);t=setTimeout(async()=>
  const r=await fetch('/api/search?q='+encodeURIComponent(v)); const rows=await r.json();
  out.innerHTML=rows.map(x=>`<a class="lot" href="/lot?barcode=${{encodeURIComponent(x.barcode)}}">
  <div class="top"><b>${{x.name}}</b><span class="qty">${{x.qty === null ? 'unallocated' : x.qty}}</span></div>
- <div class="muted">${{x.barcode}} · ${{x.lots}} lots</div></a>`).join('')||'<div class="muted">No results</div>';
+ <div class="muted">${{x.barcode}} · ${{x.lots}} lots · Odoo ${{x.odoo_qty === null ? '?' : x.odoo_qty}} · counted ${{x.qty === null ? 'not yet' : x.qty}}</div></a>`).join('')||'<div class="muted">No results</div>';
 }},200);}});
 </script>"""
 
@@ -3437,10 +3441,11 @@ let t; box.addEventListener('input',()=>{{clearTimeout(t);t=setTimeout(async()=>
         rows = q.conn.execute(
             # no COALESCE: a lot nobody has counted has no quantity, and 0 would
             # claim it was counted and found empty
-            "SELECT i.code AS barcode, i.name, SUM(v.qty) AS qty, "
+            "SELECT i.code AS barcode, i.name, SUM(v.qty) AS qty, s.qty AS odoo_qty, "
             "COUNT(DISTINCT l.id) AS lots FROM item i "
             "LEFT JOIN lot l ON l.item_id = i.id LEFT JOIN v_lot_total v ON v.lot_id = l.id "
-            "WHERE i.code LIKE ? OR i.name LIKE ? GROUP BY i.id ORDER BY qty DESC LIMIT 20",
+            "LEFT JOIN item_stock s ON s.item_id = i.id "
+            "WHERE i.code LIKE ? OR i.name LIKE ? GROUP BY i.id ORDER BY odoo_qty DESC, qty DESC LIMIT 20",
             (f"%{text}%", f"%{text}%")).fetchall()
         return [dict(r) for r in rows]
 
