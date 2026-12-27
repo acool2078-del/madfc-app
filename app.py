@@ -2688,7 +2688,6 @@ def register_notice(conn) -> str:
     A stale register is the failure that looks like success - the page works, the
     dates are just wrong - so it gets the alarm styling, not a footnote.
     """
-    from .refresh import describe_register
     state = conn.execute("SELECT * FROM register_state WHERE id = 1").fetchone()
     reg = describe_register(dict(state) if state else None)
     if not reg or not reg.get("imported_at"):
