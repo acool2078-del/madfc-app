@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS lot (
   created_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS lot_identity_idx ON lot(identity_key);
+CREATE INDEX IF NOT EXISTS lot_item_idx     ON lot(item_id);
 CREATE INDEX IF NOT EXISTS lot_expiry_idx   ON lot(expiry_date);
 CREATE INDEX IF NOT EXISTS lot_list_idx     ON lot(barcode, expiry_date, id);
 CREATE INDEX IF NOT EXISTS lot_return_idx   ON lot(return_due_date);
@@ -153,7 +154,8 @@ CREATE TABLE IF NOT EXISTS document_line (
   note                TEXT,
   UNIQUE (document_id, line_no)
 );
-CREATE INDEX IF NOT EXISTS document_line_doc_idx ON document_line(document_id);
+CREATE INDEX IF NOT EXISTS document_line_doc_idx  ON document_line(document_id);
+CREATE INDEX IF NOT EXISTS document_line_item_idx ON document_line(item_id);
 
 -- -------------------------------------------------------------------- ledger
 
@@ -168,7 +170,8 @@ CREATE TABLE IF NOT EXISTS stock_move (
   qty              REAL NOT NULL CHECK (qty > 0),
   moved_at         TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS stock_move_lot_idx ON stock_move(lot_id, from_location_id);
+CREATE INDEX IF NOT EXISTS stock_move_lot_idx  ON stock_move(lot_id, from_location_id);
+CREATE INDEX IF NOT EXISTS stock_move_item_idx ON stock_move(item_id);
 CREATE INDEX IF NOT EXISTS stock_move_doc_idx ON stock_move(document_id);
 
 -- Posting never refuses a lot for its dates; it records what the operator
@@ -2742,6 +2745,7 @@ import json
 import os
 import re
 import statistics
+import time
 from datetime import date, datetime, timezone
 
 
@@ -2909,6 +2913,14 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         if guard:
             check_read(rows, current_lots, current_barcodes)
             check_register_text(rows, existing_text(conn))
+        marks: dict[str, float] = {}
+        _t = time.perf_counter()
+
+        def _mark(name: str) -> None:
+            nonlocal _t
+            now = time.perf_counter()
+            marks[name] = round((now - _t) * 1000, 1)
+            _t = now
 
         e = Engine(conn)
         stats = {"read_rows": len(rows), "new_items": 0, "new_lots": 0, "updated_lots": 0,
@@ -2946,6 +2958,7 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
                                         policy_id=policy, barcodes=[barcode])
             stats["new_items"] += 1
 
+        _mark("items")
         # ---- lots: create what is new, refresh the register's own words
         # One lot per register occurrence, matched one to one. The register lists
         # the same identity more than once on purpose, so a key maps to a list of
@@ -2996,6 +3009,7 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             else:
                 stats["unchanged_lots"] += 1
 
+        _mark("lots")
         # ---- lots the register no longer lists: whole keys, and the extra
         # occurrences of a key the register now lists fewer times
         leftover = [(key, lot) for key, lots in existing.items() for lot in lots]
@@ -3025,19 +3039,26 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
                 conn.execute("DELETE FROM lot WHERE id = ?", (lot["id"],))
                 stats["deleted_lots"] += 1
 
+        _mark("leftover")
         # ---- items the register no longer lists and nothing else uses
         # A row the sheet dropped leaves its lot behind to be deleted, and the
         # item that came with it has no reason to stay. Anything the register
         # still lists, or that holds stock, moves or document lines, is kept.
+        # Only an item the register no longer lists can be an orphan, so the
+        # candidates are chosen in Python first. Asking SQL to prove "nothing
+        # holds this item" for every item meant four unindexed scans per item,
+        # which turned into minutes once the engine held real stock.
         live_barcodes = set(by_barcode)
-        for orphan in conn.execute(
-                "SELECT i.id, i.code, i.name FROM item i "
-                "WHERE NOT EXISTS (SELECT 1 FROM lot l WHERE l.item_id = i.id) "
-                "AND NOT EXISTS (SELECT 1 FROM stock_move m WHERE m.item_id = i.id) "
-                "AND NOT EXISTS (SELECT 1 FROM item_stock s WHERE s.item_id = i.id) "
-                "AND NOT EXISTS (SELECT 1 FROM document_line d WHERE d.item_id = i.id)"
-        ).fetchall():
-            if orphan["code"] in live_barcodes:
+        candidates = [row for row in conn.execute("SELECT i.id, i.code, i.name FROM item i")
+                      if row["code"] not in live_barcodes]
+        for orphan in candidates:
+            held = conn.execute(
+                "SELECT 1 FROM lot l WHERE l.item_id = ? "
+                "UNION SELECT 1 FROM stock_move m WHERE m.item_id = ? "
+                "UNION SELECT 1 FROM item_stock s WHERE s.item_id = ? "
+                "UNION SELECT 1 FROM document_line d WHERE d.item_id = ? LIMIT 1",
+                (orphan["id"], orphan["id"], orphan["id"], orphan["id"])).fetchone()
+            if held:
                 continue
             conn.execute("DELETE FROM item_barcode WHERE item_id = ?", (orphan["id"],))
             log_removal(conn, "item", code=orphan["code"], name=orphan["name"], at=imported_at,
@@ -3045,6 +3066,7 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             conn.execute("DELETE FROM item WHERE id = ?", (orphan["id"],))
             stats["dropped_items"] += 1
 
+        _mark("orphans")
         conn.execute(
             "INSERT INTO register_state (id, imported_at, rows, barcodes, source, note) "
             "VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET imported_at = excluded.imported_at, "
@@ -3063,6 +3085,7 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         stats["lots_without_window"] = conn.execute(
             "SELECT COUNT(*) n FROM lot WHERE retired_at IS NULL "
             "AND TRIM(COALESCE(policy_text,'')) = ''").fetchone()["n"]
+        _mark("state")
         try:
             save_snapshot(db_path, rows, source, imported_at)
             stats["snapshot_saved"] = True
@@ -3070,6 +3093,8 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             # a read-only filesystem must not fail an accepted import
             stats["snapshot_saved"] = False
             stats["snapshot_error"] = str(exc)
+        _mark("snapshot")
+        stats["phases_ms"] = marks
         return stats
     finally:
         conn.close()
@@ -3661,7 +3686,9 @@ class Handler(BaseHTTPRequestHandler):
     def _api(self, method, path, query, raw):
         """The site's contract: bearer token, JSON in, JSON out, no cookie gate."""
         headers = {k.lower(): v for k, v in self.headers.items()}
+        started = time.perf_counter()
         status, payload = Api(DB_PATH).handle(method, path, query, headers, raw)
+        handled = time.perf_counter()
         if method != "GET" and status < 400:
             # a write is only durable once it is in Supabase; say so in the reply
             try:
@@ -3672,6 +3699,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 if isinstance(payload, dict):
                     payload["durable"] = {"saved": False, "error": str(exc)}
+        finished = time.perf_counter()
+        if isinstance(payload, dict):
+            # the split between the engine's own work and the upload, so a slow
+            # post says which half is slow instead of just being slow
+            payload["timings_ms"] = {"handle": round((handled - started) * 1000, 1),
+                                     "durable": round((finished - handled) * 1000, 1)}
         self._json(payload, status)
 
     def _json(self, payload, status=200):
