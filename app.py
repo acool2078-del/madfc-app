@@ -387,6 +387,10 @@ def connect(path: str = ":memory:") -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    # Two writers on the same file must queue, not fail: a snapshot apply holds
+    # the write lock for seconds, and a second one arriving meanwhile used to
+    # die with "database is locked" halfway through its work.
+    conn.execute("PRAGMA busy_timeout = 60000")
     schema = SCHEMA_SQL
     conn.executescript(schema)
     _migrate(conn)
@@ -1845,10 +1849,17 @@ import base64
 import hmac
 import json
 import os
+import threading
 import urllib.parse
 
 
 MAX_BODY = 8 << 20   # a full register snapshot is a couple of megabytes
+
+# One snapshot apply at a time. On 2026-12-30 07:52 a second apply started while
+# the first was still writing and the two interleaved on the same file, replacing
+# every lot. A second apply now waits its turn, and says so if it waits too long.
+_APPLY_LOCK = threading.Lock()
+APPLY_WAIT_SECONDS = {"register": 120.0, "stock": 60.0, "on_order": 60.0}
 
 
 def _tokens_from_env() -> dict:
@@ -2076,17 +2087,26 @@ class Api:
             return 502, {"error": "odoo_read_failed", "message": str(exc)[:400]}
         return 200, stats
 
+    def _take_apply_lock(self, kind: str) -> None:
+        """Hold the single apply slot for the body of a snapshot write."""
+        if not _APPLY_LOCK.acquire(timeout=APPLY_WAIT_SECONDS[kind]):
+            raise ApiError(409, "apply_in_progress",
+                           f"another {kind} snapshot is still being applied; retry shortly")
+
     def _stock_snapshot(self, body: dict) -> tuple[int, dict]:
         """Odoo's quantities, pushed by the reader; the engine guards, then applies."""
         rows = body.get("rows")
         if not isinstance(rows, list) or not rows:
             raise ApiError(400, "missing_field", "rows must be a non-empty list")
+        self._take_apply_lock("stock")
         try:
             stats = apply_stock_snapshot(self.db_path, {"rows": rows},
                                          source=str(body.get("source") or "odoo"),
                                          read_at=body.get("read_at") or None)
         except RefreshRefused as exc:
             return 409, {"error": exc.code, "message": exc.message, "detail": exc.detail}
+        finally:
+            _APPLY_LOCK.release()
         return 200, stats
 
     def _on_order(self) -> dict:
@@ -2099,10 +2119,13 @@ class Api:
 
     def _on_order_snapshot(self, body: dict) -> tuple[int, dict]:
         """Store one read of Odoo's purchase side, whole; nothing is applied to stock."""
+        self._take_apply_lock("on_order")
         try:
             stats = apply_on_order_snapshot(self.db_path, body)
         except ValueError as exc:
             raise ApiError(400, "bad_payload", str(exc))
+        finally:
+            _APPLY_LOCK.release()
         return 200, stats
 
     def _register_snapshot(self, body: dict) -> tuple[int, dict]:
@@ -2116,11 +2139,14 @@ class Api:
             raise ApiError(400, "missing_field", "rows must be a non-empty list")
         source = str(body.get("source") or "publisher")
         imported_at = body.get("read_at") or None
+        self._take_apply_lock("register")
         try:
             stats = apply_snapshot(self.db_path, {"rows": rows}, source=source,
                                    imported_at=imported_at)
         except RefreshRefused as exc:
             return 409, {"error": exc.code, "message": exc.message, "detail": exc.detail}
+        finally:
+            _APPLY_LOCK.release()
         return 200, stats
 
     def _scan(self, query: dict) -> dict:
@@ -2905,6 +2931,14 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
     imported_at = imported_at or now_utc()
     conn = connect(db_path)
     try:
+        # The whole apply is one transaction. The connection is autocommit
+        # (isolation_level=None), so without this BEGIN every delete and insert
+        # landed on its own: an apply that was interrupted, or a second apply
+        # that arrived while this one was still running, left the register half
+        # replaced. BEGIN IMMEDIATE takes the write lock up front, and the
+        # busy_timeout on the connection makes a competing writer wait instead
+        # of failing with "database is locked".
+        conn.execute("BEGIN IMMEDIATE")
         current_lots = conn.execute(
             "SELECT COUNT(*) n FROM lot WHERE retired_at IS NULL").fetchone()["n"]
         current_barcodes = conn.execute(
@@ -3075,7 +3109,7 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             (imported_at, len(rows), len(by_barcode), source,
              f"{stats['new_lots']} new, {stats['retired_lots']} retired, "
              f"{stats['deleted_lots']} dropped"))
-        conn.commit()
+        conn.execute("COMMIT")
         stats["lots_after"] = conn.execute(
             "SELECT COUNT(*) n FROM lot WHERE retired_at IS NULL").fetchone()["n"]
         stats["imported_at"] = imported_at
@@ -3096,6 +3130,12 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         _mark("snapshot")
         stats["phases_ms"] = marks
         return stats
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:                            # noqa: BLE001 - the apply already failed
+            pass
+        raise
     finally:
         conn.close()
 
