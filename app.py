@@ -201,6 +201,18 @@ CREATE TABLE IF NOT EXISTS register_state (
   note          TEXT
 );
 
+-- The day each register row was first applied, keyed by what the row says.
+-- A production date written without a year means the year the row was written,
+-- so a row typed in 2027 must not be read as 2026 just because the sheet's
+-- older rows are. Rows already in the register when this started are stamped
+-- with the register's own year.
+CREATE TABLE IF NOT EXISTS register_row (
+  row_key    TEXT PRIMARY KEY,          -- barcode|production text|expiry text
+  first_seen TEXT NOT NULL,             -- YYYY-MM-DD, the day it was first applied
+  last_seen  TEXT NOT NULL              -- YYYY-MM-DD, the day it was last in a read
+);
+CREATE INDEX IF NOT EXISTS register_row_last_seen_idx ON register_row(last_seen);
+
 -- When Odoo was last read, beside the register's own freshness row.
 CREATE TABLE IF NOT EXISTS stock_state (
   id          INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2772,7 +2784,7 @@ import os
 import re
 import statistics
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 
 
@@ -2810,15 +2822,19 @@ REGISTER_YEAR = 2026
 TWO_PART_DATE = re.compile(r"^(\d{1,2})/(\d{1,2})$")
 
 
-def parse_production_date(text, expiry: date | None = None) -> tuple[date | None, str | None]:
+def parse_production_date(text, expiry: date | None = None,
+                         year: int | None = None) -> tuple[date | None, str | None]:
     """Read a production date, including the register's two-part form.
 
     "8/26" is 26 August 2026, not August 2026 and not a year: 345 of the
     register's two-part rows carry a second number above 12, which cannot be a
-    month. A row whose 2026 date would sit on or after its own expiry is moved
-    to the year that puts it just before the expiry, and the caller reports the
-    row so a person can look at it. Nothing here derives a date from the shelf
-    life.
+    month. The year is the one the row was written in, which is the year stamped
+    on the row the first time the engine applied it: rows already in the register
+    when stamping started carry the register's own year (2026), a row typed later
+    carries the day it first appeared. A row whose date would sit on or after its
+    own expiry is moved to the year that puts it just before the expiry, and the
+    caller reports the row so a person can look at it. Nothing here derives a date
+    from the shelf life.
     """
     parsed = parse_register_date(text)
     if parsed:
@@ -2830,14 +2846,14 @@ def parse_production_date(text, expiry: date | None = None) -> tuple[date | None
         return None, None
     month, day = int(match.group(1)), int(match.group(2))
     try:
-        candidate = date(REGISTER_YEAR, month, day)
+        candidate = date(year or REGISTER_YEAR, month, day)
     except ValueError:
         return None, None
     if candidate < expiry:
         return candidate, "register year"
-    for year in (expiry.year, expiry.year - 1, expiry.year - 2):
+    for candidate_year in (expiry.year, expiry.year - 1, expiry.year - 2):
         try:
-            moved = date(year, month, day)
+            moved = date(candidate_year, month, day)
         except ValueError:
             continue
         if moved < expiry:
@@ -2850,6 +2866,15 @@ def parse_days(text) -> int | None:
         return None
     match = re.search(r"(\d+)", str(text))
     return int(match.group(1)) if match else None
+
+
+def row_key(row: dict) -> str:
+    """What a register row says, so the same row can be recognised next read.
+
+    Row numbers shift as the team inserts and deletes rows, so the identity is
+    the barcode and the two dates exactly as the sheet writes them.
+    """
+    return "|".join(str(row.get(k) or "").strip() for k in ("barcode", "production", "expiry"))
 
 
 NOT_IN_SHEET = "not in main sheet"
@@ -3004,7 +3029,38 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
                  "duplicates": 0, "skipped_rows": 0, "retired_lots": 0,
                  "deleted_lots": 0, "unchanged_lots": 0, "lots_after": 0,
                  "renamed_items": 0, "dropped_items": 0,
-                 "yearless_production": 0, "production_year_guard": []}
+                 "yearless_production": 0, "production_year_guard": [],
+                 "rows_first_seen_today": 0}
+
+        # ---- the year each row was written, so a two-part production date is
+        # read in the year that row appeared and not in the year the sheet began.
+        # The first time this runs the table is empty: every row already in the
+        # register is stamped with the register's own year, so nothing that is in
+        # the sheet tonight changes. From then on a row takes the day it first
+        # showed up in a read.
+        seen_before = {r["row_key"]: r["first_seen"]
+                       for r in conn.execute("SELECT row_key, first_seen FROM register_row")}
+        seeding = not seen_before
+        today = imported_at[:10]
+        first_seen: dict[str, str] = dict(seen_before)
+        for row in rows:
+            key = row_key(row)
+            if key not in first_seen:
+                first_seen[key] = f"{REGISTER_YEAR}-01-01" if seeding else today
+                conn.execute(
+                    "INSERT OR IGNORE INTO register_row (row_key, first_seen, last_seen) "
+                    "VALUES (?,?,?)", (key, first_seen[key], today))
+                if not seeding:
+                    stats["rows_first_seen_today"] += 1
+            else:
+                conn.execute("UPDATE register_row SET last_seen = ? WHERE row_key = ?",
+                             (today, key))
+        try:
+            cutoff = (date.fromisoformat(today) - timedelta(days=90)).isoformat()
+            conn.execute("DELETE FROM register_row WHERE last_seen < ?", (cutoff,))
+        except ValueError:
+            pass
+        _mark("row_years")
 
         # ---- items: one per barcode, created only when the barcode is new
         items = {r["code"]: r["id"] for r in conn.execute("SELECT code, id FROM item")}
@@ -3025,7 +3081,12 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             shelf_lives = []
             for r in group:
                 exp = parse_register_date(r.get("expiry"))
-                prod, _ = parse_production_date(r.get("production"), exp)
+                written = first_seen.get(row_key(r)) or f"{REGISTER_YEAR}-01-01"
+                try:
+                    written_year = int(written[:4])
+                except ValueError:
+                    written_year = REGISTER_YEAR
+                prod, _ = parse_production_date(r.get("production"), exp, written_year)
                 if prod and exp and exp > prod:
                     shelf_lives.append((exp - prod).days)
             policy = e.add_policy(
@@ -3054,7 +3115,12 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         for row in rows:
             barcode = str(row["barcode"]).strip()
             exp = parse_register_date(row.get("expiry"))
-            prod, how = parse_production_date(row.get("production"), exp)
+            written = first_seen.get(row_key(row)) or f"{REGISTER_YEAR}-01-01"
+            try:
+                written_year = int(written[:4])
+            except ValueError:
+                written_year = REGISTER_YEAR
+            prod, how = parse_production_date(row.get("production"), exp, written_year)
             if prod and how:
                 stats["yearless_production"] += 1
                 if how == "moved before expiry":
@@ -3161,8 +3227,9 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             (imported_at, len(rows), len(by_barcode), source,
              f"{stats['new_lots']} new, {stats['retired_lots']} retired, "
              f"{stats['deleted_lots']} dropped, {stats['skipped_rows']} skipped, "
-             f"{stats['yearless_production']} two-part dates read as {REGISTER_YEAR}, "
-             f"{len(stats['production_year_guard'])} moved before expiry"))
+             f"{stats['yearless_production']} two-part dates, "
+             f"{len(stats['production_year_guard'])} moved before expiry, "
+             f"{stats['rows_first_seen_today']} rows first seen today"))
         conn.execute("COMMIT")
         stats["lots_after"] = conn.execute(
             "SELECT COUNT(*) n FROM lot WHERE retired_at IS NULL").fetchone()["n"]
