@@ -2802,6 +2802,49 @@ def parse_register_date(text) -> date | None:
         return None
 
 
+# The register writes some production dates as month/day with no year. The year
+# is the one the row was written in, which for this sheet is 2026; the tab's
+# entry-date column carries the name of whoever typed the row, not a date, so
+# there is nothing per-row to read and the sheet's own year stands.
+REGISTER_YEAR = 2026
+TWO_PART_DATE = re.compile(r"^(\d{1,2})/(\d{1,2})$")
+
+
+def parse_production_date(text, expiry: date | None = None) -> tuple[date | None, str | None]:
+    """Read a production date, including the register's two-part form.
+
+    "8/26" is 26 August 2026, not August 2026 and not a year: 345 of the
+    register's two-part rows carry a second number above 12, which cannot be a
+    month. A row whose 2026 date would sit on or after its own expiry is moved
+    to the year that puts it just before the expiry, and the caller reports the
+    row so a person can look at it. Nothing here derives a date from the shelf
+    life.
+    """
+    parsed = parse_register_date(text)
+    if parsed:
+        return parsed, None
+    if expiry is None:
+        return None, None
+    match = TWO_PART_DATE.match(str(text or "").strip().replace("-", "/"))
+    if not match:
+        return None, None
+    month, day = int(match.group(1)), int(match.group(2))
+    try:
+        candidate = date(REGISTER_YEAR, month, day)
+    except ValueError:
+        return None, None
+    if candidate < expiry:
+        return candidate, "register year"
+    for year in (expiry.year, expiry.year - 1, expiry.year - 2):
+        try:
+            moved = date(year, month, day)
+        except ValueError:
+            continue
+        if moved < expiry:
+            return moved, "moved before expiry"
+    return None, None
+
+
 def parse_days(text) -> int | None:
     if not text:
         return None
@@ -2960,7 +3003,8 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         stats = {"read_rows": len(rows), "new_items": 0, "new_lots": 0, "updated_lots": 0,
                  "duplicates": 0, "skipped_rows": 0, "retired_lots": 0,
                  "deleted_lots": 0, "unchanged_lots": 0, "lots_after": 0,
-                 "renamed_items": 0, "dropped_items": 0}
+                 "renamed_items": 0, "dropped_items": 0,
+                 "yearless_production": 0, "production_year_guard": []}
 
         # ---- items: one per barcode, created only when the barcode is new
         items = {r["code"]: r["id"] for r in conn.execute("SELECT code, id FROM item")}
@@ -2980,7 +3024,8 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             windows = [w for w in windows if w is not None]
             shelf_lives = []
             for r in group:
-                prod, exp = parse_register_date(r.get("production")), parse_register_date(r.get("expiry"))
+                exp = parse_register_date(r.get("expiry"))
+                prod, _ = parse_production_date(r.get("production"), exp)
                 if prod and exp and exp > prod:
                     shelf_lives.append((exp - prod).days)
             policy = e.add_policy(
@@ -3008,8 +3053,15 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
         seen_keys = set()
         for row in rows:
             barcode = str(row["barcode"]).strip()
-            prod = parse_register_date(row.get("production"))
             exp = parse_register_date(row.get("expiry"))
+            prod, how = parse_production_date(row.get("production"), exp)
+            if prod and how:
+                stats["yearless_production"] += 1
+                if how == "moved before expiry":
+                    stats["production_year_guard"].append(
+                        {"row": row.get("row"), "barcode": barcode,
+                         "production": str(row.get("production")),
+                         "expiry": str(row.get("expiry")), "used": prod.isoformat()})
             if not prod or not exp or exp <= prod:
                 stats["skipped_rows"] += 1
                 continue
@@ -3108,7 +3160,9 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
             "note = excluded.note",
             (imported_at, len(rows), len(by_barcode), source,
              f"{stats['new_lots']} new, {stats['retired_lots']} retired, "
-             f"{stats['deleted_lots']} dropped"))
+             f"{stats['deleted_lots']} dropped, {stats['skipped_rows']} skipped, "
+             f"{stats['yearless_production']} two-part dates read as {REGISTER_YEAR}, "
+             f"{len(stats['production_year_guard'])} moved before expiry"))
         conn.execute("COMMIT")
         stats["lots_after"] = conn.execute(
             "SELECT COUNT(*) n FROM lot WHERE retired_at IS NULL").fetchone()["n"]
