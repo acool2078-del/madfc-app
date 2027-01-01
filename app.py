@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS lot (
   register_location TEXT,                  -- DC, FC or Exp as the register writes it
   vendor_text       TEXT,                  -- supplier name as the register writes it
   policy_text       TEXT,                  -- "30 Days EXP", "45 Days to DC", ...
+  register_count    TEXT,                  -- the sheet's own count for this row, verbatim
   -- A lot the register no longer lists, kept because documents were posted
   -- against it. Never deleted while it carries a movement.
   retired_at        TEXT,
@@ -416,6 +417,7 @@ LOT_COLUMNS = {
     "policy_text": "TEXT",
     "retired_at": "TEXT",
     "retired_reason": "TEXT",
+    "register_count": "TEXT",
 }
 
 
@@ -650,7 +652,7 @@ class Engine:
     def create_lot(self, item_id, barcode, production_date, expiry_date=None, *,
                    policy_id=None, supplier_id=None, received_on=None,
                    allow_duplicate=False, source_ref=None, register_location=None,
-                   vendor_text=None, policy_text=None) -> str:
+                   vendor_text=None, policy_text=None, register_count=None) -> str:
         """Create a lot record. Identity is barcode+production+expiry.
 
         allow_duplicate keeps a duplicate register row visible as its own lot
@@ -706,12 +708,12 @@ class Engine:
             self.conn.execute(
                 "INSERT INTO lot (id,item_id,barcode,production_date,expiry_date,identity_key,"
                 "return_due_date,policy_id,policy_snapshot,supplier_id,duplicate_of,source_ref,"
-                "register_location,vendor_text,policy_text,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "register_location,vendor_text,policy_text,register_count,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (lot_id, item["id"], barcode, prod.isoformat(), exp.isoformat(), key,
                  return_due, snapshot["policy_id"], dumps(snapshot), supplier_id,
                  duplicate_of, source_ref, register_location, vendor_text, policy_text,
-                 now_utc()),
+                 register_count, now_utc()),
             )
         return lot_id
 
@@ -2275,8 +2277,8 @@ class Api:
         changed_since = (query.get("changed_since") or [None])[0]
         cursor = (query.get("cursor") or [None])[0]
 
-        where, args = [], []          # filters, reused for the total
-        page_where, page_args = [], []  # filters plus the cursor
+        where, args = ["l.retired_at IS NULL"], []   # filters, reused for the total
+        page_where, page_args = [], []                # filters plus the cursor
         if barcode:
             where.append("l.barcode = ?")
             args.append(barcode)
@@ -2307,7 +2309,8 @@ class Api:
         sql = (
             "SELECT l.id AS lot_id, l.barcode, l.production_date, l.expiry_date, "
             "l.return_due_date, l.identity_key, l.duplicate_of, l.created_at, "
-            "l.register_location, l.vendor_text, l.policy_text, s.name AS supplier_name, "
+            "l.register_location, l.vendor_text, l.policy_text, l.register_count, "
+            "s.name AS supplier_name, "
             "i.code AS item, i.name AS item_name, i.category, "
             "COALESCE(mv.move_count, 0) AS move_count, "
             "COALESCE(mv.last_move, l.created_at) AS updated_at, "
@@ -2340,6 +2343,15 @@ class Api:
                 row["identity_key"] = (f"{row['barcode']}|{row['production_date']}|"
                                        f"{row['expiry_date']}")
                 row["qty"] = None if not row["move_count"] else row["qty"]
+                # the sheet's own count for this row, and whether it says the lot
+                # holds anything at all. A zero count is a counted-and-empty lot:
+                # it stays in the register, it just is not stock.
+                counted = row.pop("register_count", None)
+                row["register_count"] = counted
+                try:
+                    row["has_stock"] = float(str(counted).strip()) > 0
+                except (TypeError, ValueError):
+                    row["has_stock"] = False
                 row["days_to_expiry"] = (parse_date(row["expiry_date"])
                                          - parse_date(today)).days
                 row["days_to_return"] = ((parse_date(row["return_due_date"])
@@ -2361,7 +2373,12 @@ class Api:
             if where:
                 count_sql += " WHERE " + " AND ".join(where)
             total = conn.execute(count_sql, args).fetchone()["n"]
+            # the same filter, narrowed to the lots the sheet counts as holding
+            # something, so a page can say "6,183 lots, 5,968 with stock"
+            stock_sql = count_sql + " AND CAST(TRIM(COALESCE(l.register_count,'')) AS REAL) > 0"
+            total_with_stock = conn.execute(stock_sql, args).fetchone()["n"]
             return {"as_of": today, "count": len(lots), "total": total,
+                    "total_with_stock": total_with_stock,
                     "has_more": has_more, "next_cursor": next_cursor,
                     "filters": {"barcode": barcode, "category": category,
                                 "expiry_from": expiry_from, "expiry_to": expiry_to,
@@ -3145,18 +3162,20 @@ def apply_snapshot(db_path: str, snapshot: dict, *, source: str = "register",
                              source_ref=f"register row {row.get('row')}",
                              register_location=(row.get("location") or None),
                              vendor_text=(row.get("vendor") or None),
-                             policy_text=(row.get("window") or None))
+                             policy_text=(row.get("window") or None),
+                             register_count=(row.get("count") or None))
                 created[key] = created.get(key, 0) + 1
                 stats["new_lots"] += 1
                 continue
             wanted = ((row.get("location") or None), (row.get("vendor") or None),
-                      (row.get("window") or None))
-            have = (lot["register_location"], lot["vendor_text"], lot["policy_text"])
+                      (row.get("window") or None), (str(row.get("count") or "") or None))
+            have = (lot["register_location"], lot["vendor_text"], lot["policy_text"],
+                    lot["register_count"])
             if wanted != have or lot["retired_at"]:
                 conn.execute(
                     "UPDATE lot SET register_location = ?, vendor_text = ?, policy_text = ?, "
-                    "retired_at = NULL, retired_reason = NULL WHERE id = ?",
-                    (wanted[0], wanted[1], wanted[2], lot["id"]))
+                    "register_count = ?, retired_at = NULL, retired_reason = NULL WHERE id = ?",
+                    (wanted[0], wanted[1], wanted[2], wanted[3], lot["id"]))
                 stats["updated_lots"] += 1
             else:
                 stats["unchanged_lots"] += 1
